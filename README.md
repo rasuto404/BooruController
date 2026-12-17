@@ -2,7 +2,7 @@
 
 # BooruController for macOS
 
-BooruController is a Mac app for timed Edge and Endurance sessions and for slideshows. It plays pictures and videos from your Mac, Gelbooru, e621, Rule34.xxx, or Yande.re. Connect compatible toys over Bluetooth or through Intiface Central and set their intensity limits in the app. Spotify Soloist plays background music and adds playback controls to the Player tab.
+BooruController is a Mac app for timed Edge and Endurance sessions and for slideshows. It plays pictures and videos from your Mac, Gelbooru, e621, Rule34.xxx, or Yande.re. Connect compatible toys over Bluetooth or through Intiface Central and set their intensity limits in the app. Spotify Soloist plays background music and adds playback controls to the Player tab. (iOS Version coming soon!)
 
 - [Screenshots](#screenshots)
 - [Set up the app](#set-up-the-app)
