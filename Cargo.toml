@@ -1,0 +1,26 @@
+[package]
+name = "booru-controller"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dom_query = "0.30"
+eframe = { version="0.31.1", default-features=false, features=["glow","default_fonts"] }
+objc2-app-kit = {version="0.3.2", default-features=false,features=["NSWorkspace","NSAccessibility"]}
+rfd = "0.18"
+tempfile = "3"
+libc = "0.2"
+plist = {version="1",default-features=false}
+serde = {version="1.0",features=["derive"]}
+serde_json = "1"
+rand = "0.8"
+image = {version="0.25",default-features=false,features=["jpeg","png","gif","webp","bmp"]}
+rodio = {version="0.20", default-features=false,features=["wav","mp3"]}
+tungstenite = "0.29"
+reqwest = {version="0.12",default-features=false,features=["blocking","rustls-tls"]}
+tokio = {version="1",features=["io-util","macros","net","rt","sync","time"]}
+
+[profile.release]
+strip = true
+opt-level = 2

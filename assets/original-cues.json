@@ -1,0 +1,122 @@
+{
+  "first": [
+    {
+      "msg": "Settle into an easy pace.",
+      "min": 28,
+      "max": 42,
+      "rate": 2.3
+    }
+  ],
+  "go": [
+    {
+      "msg": "Find a steady rhythm.",
+      "min": 18,
+      "max": 36,
+      "rate": 2.4
+    },
+    {
+      "msg": "Pick up the pace for a short burst.",
+      "min": 8,
+      "max": 14,
+      "rate": 4.6
+    },
+    {
+      "msg": "Ease back and keep it even.",
+      "min": 38,
+      "max": 58,
+      "rate": 1.2
+    },
+    {
+      "msg": "Stay with the beat.",
+      "min": 17,
+      "max": 35,
+      "rate": 3.1
+    },
+    {
+      "msg": "Reset your grip and start gently.",
+      "min": 13,
+      "max": 26,
+      "rate": 1.7
+    }
+  ],
+  "stop": [
+    {
+      "msg": "Take your hands away and breathe.",
+      "min": 10,
+      "max": 25,
+      "rate": 0
+    },
+    {
+      "msg": "Pause until the next cue.",
+      "min": 8,
+      "max": 18,
+      "rate": 0
+    },
+    {
+      "msg": "Let the tension settle.",
+      "min": 16,
+      "max": 29,
+      "rate": 0
+    }
+  ],
+  "finish": [
+    {
+      "msg": "This is the final interval.",
+      "min": 18,
+      "max": 36,
+      "rate": 3.6
+    },
+    {
+      "msg": "Finish at your own pace.",
+      "min": 30,
+      "max": 52,
+      "rate": 2.5
+    },
+    {
+      "msg": "One last short round.",
+      "min": 10,
+      "max": 17,
+      "rate": 4.3
+    }
+  ],
+  "noCum": [
+    {
+      "msg": "The session ends here. Let yourself cool down.",
+      "min": 1,
+      "max": 1,
+      "rate": 0
+    }
+  ],
+  "gentle": [
+    {
+      "msg": "Rest before the last stretch.",
+      "min": 42,
+      "max": 60,
+      "rate": 0
+    }
+  ],
+  "average": [
+    {
+      "msg": "Take a breather before another round.",
+      "min": 42,
+      "max": 60,
+      "rate": 0
+    }
+  ],
+  "evil": [
+    {
+      "msg": "Another round is coming. Reset your pace.",
+      "min": 27,
+      "max": 40,
+      "rate": 0
+    }
+  ],
+  "long": [
+    {
+      "msg": "Use this break to settle in for a longer session.",
+      "min": 21,
+      "max": 35,
+      "rate": 0
+    }
+  ]
+}
