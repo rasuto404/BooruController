@@ -81,7 +81,14 @@ impl App {
             self.game.as_ref().and_then(|_| self.session_frame.as_ref())
         });
         if let Some(texture) = texture {
-            let area = rect.shrink(if full { 0. } else { 12. });
+            let mut area = rect.shrink(if full { 0. } else { 12. });
+            if full
+                && self.game.is_none()
+                && let Some(bar) = ui.memory(|m| m.area_rect("player-controls"))
+            {
+                // Equal space above and below keeps the preview centered and clear of the buttons.
+                area = area.shrink2(vec2(0., area.bottom() - bar.top() + 12.));
+            }
             let src = texture.size_vec2();
             let scale = (area.width() / src.x).min(area.height() / src.y);
             let dst = Rect::from_center_size(area.center(), src * scale);

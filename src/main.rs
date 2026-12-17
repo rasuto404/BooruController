@@ -1939,7 +1939,7 @@ impl App {
         let reveal = self.booru.reveal_result.take();
         let mut preview = None;
         for (row, items) in self.booru.results.chunks(columns).enumerate() {
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 for (column, key) in items.iter().enumerate() {
                     ui.push_id(key, |ui| {
                         ui.allocate_ui_with_layout(
@@ -3853,6 +3853,53 @@ mod ui_tests {
         frame(&mut app, Some(Key::Escape));
         assert!(!app.fullscreen && app.game.as_ref().unwrap().paused);
         assert!(app.drive_requests().is_empty());
+    }
+    #[test]
+    fn gallery_rows_line_up_and_previews_stay_clear_of_the_controls() {
+        let ctx = Context::default();
+        App::style(&ctx);
+        let mut app = App::with_settings(Settings::default());
+        let dir = tempfile::tempdir().unwrap();
+        for (name, w, h) in [("wide", 400, 100), ("tall", 100, 400), ("square", 50, 50)] {
+            let path = dir.path().join(format!("{name}.png"));
+            image::RgbImage::new(w, h).save(&path).unwrap();
+            app.booru.results.push(path.to_str().unwrap().to_owned());
+        }
+        app.page = Page::Booru;
+        booru_output(&ctx, &mut app, vec![]);
+        let output = booru_output(&ctx, &mut app, vec![]);
+        let tops: Vec<_> = texts(&output)
+            .into_iter()
+            .filter_map(|(text, rect)| (text == "Preview").then_some(rect.top()))
+            .collect();
+        assert_eq!(tops.len(), 3);
+        assert!(tops.iter().all(|top| (top - tops[0]).abs() < 0.5), "{tops:?}");
+
+        app.fullscreen = true;
+        let size = vec2(1024., 768.);
+        for index in 0..3 {
+            app.booru.index = index;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut frame = || {
+                let output = ctx.run(screen(size, vec![]), |ctx| app.fullscreen_player(ctx));
+                output.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.brush.is_some() => Some(r.rect),
+                    _ => None,
+                })
+            };
+            while frame().is_none() {
+                assert!(Instant::now() < deadline, "preview never loaded");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..3 {
+                frame();
+            }
+            let picture = frame().unwrap();
+            let bar = ctx.memory(|m| m.area_rect("player-controls")).unwrap();
+            assert!((picture.center() - (size / 2.).to_pos2()).length() < 1.);
+            assert!(picture.bottom() < bar.top() && picture.top() >= 0.);
+            assert!(picture.left() >= 0. && picture.right() <= size.x);
+        }
     }
     #[test]
     fn slider_click_previews_only_the_changed_limit_and_expires() {
