@@ -215,4 +215,4 @@ The icons are already built. To change them, replace `packaging/app-icon.png` (F
 
 ## License
 
-MIT License. Copyright (c) 2026 rasuto404. See [LICENSE.md](LICENSE.md). The bundled FFmpeg executable is licensed separately under the LGPL. The [FFmpeg notices and build recipe](packaging/vendor/NOTICE.txt) accompany the executable, and the exact source archive is available on the [release page](../../releases/tag/v1.0).
+MIT License. Copyright (c) 2026 rasuto404. See [LICENSE.md](LICENSE.md). The bundled FFmpeg executable is licensed separately under the LGPL. The [FFmpeg notices and build recipe](packaging/vendor/NOTICE.txt) accompany the executable, and the exact source archive is available on the [release page](../../releases/latest).

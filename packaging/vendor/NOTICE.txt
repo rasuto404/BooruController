@@ -3,6 +3,6 @@ The separate FFmpeg executable is licensed under the GNU Lesser General Public L
 
 Exact unmodified source: https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz
 SHA-256: ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da
-The same source archive is attached to the BooruController v1.0 GitHub release.
+The same source archive is attached to each BooruController GitHub release.
 
 Run build-ffmpeg.sh with the archive path to rebuild the executable on Apple Silicon with Apple Clang. The script records the complete configure options and uses no external codec libraries.
