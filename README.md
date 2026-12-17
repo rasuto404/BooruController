@@ -1,4 +1,4 @@
-![BooruController plays videos and slideshows from Gelbooru and e621, connects compatible toys through Intiface Central, and plays background music through Spotify Soloist.](packaging/banner.png)
+![Watch videos or make slideshows from your favorite booru/imageboard. Intiface Central connects compatible devices. Spotify Soloist plays background music.](packaging/banner.png)
 
 # BooruController for macOS
 
