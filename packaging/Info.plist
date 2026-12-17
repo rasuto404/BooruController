@@ -11,6 +11,7 @@
     <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>CFBundleVersion</key><string>15</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSBluetoothAlwaysUsageDescription</key><string>Scan for and connect to compatible devices over Bluetooth.</string>
     <key>NSDownloadsFolderUsageDescription</key><string>Import new Gelbooru images and clips while you have automatic import enabled.</string>
     <key>NSLocalNetworkUsageDescription</key><string>Connect to your Intiface server and pair Spotify Soloist with Spotify on your local network.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>

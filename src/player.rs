@@ -77,16 +77,25 @@ impl App {
             ui.painter()
                 .rect_stroke(rect, radius, Stroke::new(1_f32, BORDER), StrokeKind::Inside);
         }
-        if let Some(texture) = &self.preview.texture {
+        let texture = self.preview.texture.as_ref().or_else(|| {
+            self.game.as_ref().and_then(|_| self.session_frame.as_ref())
+        });
+        if let Some(texture) = texture {
             let area = rect.shrink(if full { 0. } else { 12. });
             let src = texture.size_vec2();
             let scale = (area.width() / src.x).min(area.height() / src.y);
             let dst = Rect::from_center_size(area.center(), src * scale);
-            let alpha = appearance(ui, Id::new("viewer-media"), texture.id()) * self.countdown().2;
+            let alpha = if self.game.is_some() {
+                self.countdown().2
+            } else {
+                appearance(ui, Id::new("viewer-media"), texture.id())
+            };
             Image::new(texture)
                 .corner_radius(if full { 0 } else { 10 })
                 .tint(Color32::WHITE.gamma_multiply(alpha))
                 .paint_at(ui, dst);
+        } else if self.game.is_some() {
+            return;
         } else if let Some(error) = &self.preview.error {
             ui.put(
                 rect.shrink(28.),
@@ -100,6 +109,47 @@ impl App {
         }
         if action.double_clicked() {
             self.full_view(ui.ctx(), !full);
+        }
+    }
+
+    pub(super) fn update_session_preview(&mut self, ctx: &Context) {
+        let game = self.game.as_ref().unwrap();
+        let key = game.image();
+        if !self.preview.shows(key) {
+            if let Some(key) = key {
+                if self.preview.texture.is_some() {
+                    self.session_frame = self.preview.texture.clone();
+                }
+                self.preview = self.upcoming.remove(key).unwrap_or_default();
+            } else {
+                self.session_frame = None;
+                self.preview.clear_media();
+            }
+        }
+        self.preview.volume = self.settings.volume * self.countdown().2;
+        self.preview.guest_options(self.booru.applied);
+        self.preview.update(ctx, key, game.paused);
+        self.waiting_for_media = key.is_some() && self.preview.texture.is_none();
+
+        if self.preview.texture.is_some() {
+            self.session_frame = None;
+        }
+        let mut neighbors = Vec::new();
+        let len = game.deck.len();
+        if len > 1 {
+            neighbors.extend([
+                game.deck[(game.pos + 1) % len].as_str(),
+                game.deck[(game.pos + len - 1) % len].as_str(),
+            ]);
+        }
+        if game.phase != Phase::Slide && let Some(end) = &game.end_pic {
+            neighbors.push(end);
+        }
+        self.upcoming.retain(|path, _| neighbors.contains(&path.as_str()) && Some(path.as_str()) != key);
+        for next in neighbors.into_iter().filter(|next| Some(*next) != key) {
+            let preview = self.upcoming.entry(next.to_owned()).or_default();
+            preview.guest_options(self.booru.applied);
+            preview.update(ctx, Some(next), true);
         }
     }
 
@@ -117,11 +167,11 @@ impl App {
             self.full_view(ctx, false);
             return;
         }
-        self.preview.update(
-            ctx,
-            path.as_deref(),
-            self.game.as_ref().is_some_and(|g| g.paused),
-        );
+        if self.game.is_some() {
+            self.update_session_preview(ctx);
+        } else {
+            self.preview.update(ctx, path.as_deref(), false);
+        }
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
@@ -222,9 +272,7 @@ impl App {
                                 self.stop_output();
                             }
                             if ui.button("End session").clicked() {
-                                self.stop_output();
-                                self.game = None;
-                                crate::booru::stop_prefetch();
+                                self.end_session();
                                 self.full_view(ctx, false);
                             }
                         }

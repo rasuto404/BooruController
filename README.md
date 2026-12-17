@@ -2,12 +2,13 @@
 
 # BooruController for macOS
 
-BooruController is a Mac app for timed Edge and Endurance sessions and for slideshows. It plays pictures and videos from your Mac, Gelbooru or e621. Intiface Central connects compatible toys and lets you set intensity limits. Spotify Soloist plays background music and adds playback controls to the Player tab.
+BooruController is a Mac app for timed Edge and Endurance sessions and for slideshows. It plays pictures and videos from your Mac, Gelbooru, e621, Rule34.xxx, or Yande.re. Connect compatible toys over Bluetooth or through Intiface Central and set their intensity limits in the app. Spotify Soloist plays background music and adds playback controls to the Player tab.
 
 - [Screenshots](#screenshots)
 - [Set up the app](#set-up-the-app)
 - [Connect your toys](#connect-your-toys)
 - [Get a Gelbooru API key](#get-a-gelbooru-api-key)
+- [Get a Rule34.xxx API key](#get-a-rule34xxx-api-key)
 - [Features](#features)
 - [Build it yourself](#build-it-yourself)
 
@@ -53,20 +54,18 @@ Settings and picture paths are saved on your Mac when you quit, in `~/Library/Ap
 
 ## Connect your toys
 
-BooruController talks to toys through Intiface Central, a free app that handles the Bluetooth connection. Intiface needs no account, key or token.
+BooruController offers two connection methods in **Devices**. Both use the same limits and test controls.
 
-1. Install [Intiface Central](https://intiface.com/), open it and start its server.
-2. Turn on your toy and put it in pairing mode if it has one. Disconnect it from the maker's phone app first, since most toys accept one connection at a time.
-3. In BooruController, open **Intiface** and click **Connect**. The default address, `ws://127.0.0.1:12345`, is right when Intiface runs on the same Mac. The app only accepts local and private network addresses.
-4. Click **Scan for devices**. Each toy gets its own card when it is found. **Refresh** reads Intiface's current list again.
-5. Check that the pill on the card says **Enabled**, then use **Test** to try the toy at a low setting.
-6. Set **Min intensity** and **Max intensity** to the range you want sessions to use.
+- **Direct Bluetooth** uses the Rust Buttplug library to connect to supported Bluetooth Low Energy devices. Turn on Bluetooth, click **Connect**, and allow Bluetooth access if macOS asks.
+- **Intiface Central** is the default. Start the [Intiface Central](https://intiface.com/) server and click **Connect**. Use `ws://127.0.0.1:12345` if Intiface runs on the same Mac. BooruController accepts localhost and private network addresses.
 
-Connecting doesn't start any movement. If it won't connect, disconnect other apps from Intiface first.
+1. Turn on your toy and put it in pairing mode if it has one. Release it from any other app that is connected to it.
+2. Click **Scan for devices**. Each detected toy gets a card. **Refresh** reads the current device list.
+3. Check that the card says **Enabled**, then use **Test** at a low setting. Set **Min intensity** and **Max intensity** to the range you want sessions to use.
 
 ### Toy types
 
-Each card shows what kind of toy it is: stroker, auto stroker, sex machine, thrusting dildo, butt plug, prostate massager, G-spot vibrator, wand, cock ring, egg or bullet, pump, rotating toy, vibrator or e-stim. Intiface only reports a name and the motors, so the app checks the name against known product lines and then goes by the motors. A rebranded toy appears under the name Intiface gives it. An Einso 7-mode stroker, for example, shows up as JoyHub Mowgli II.
+Each card shows what kind of toy it is: stroker, auto stroker, sex machine, thrusting dildo, butt plug, prostate massager, G-spot vibrator, wand, cock ring, egg or bullet, pump, rotating toy, vibrator or e-stim. BooruController checks the reported name against known product lines and uses the motors as a fallback. A rebranded toy appears under the name Buttplug reports. An Einso 7-mode stroker, for example, shows up as JoyHub Mowgli II.
 
 New toys are enabled automatically, except e-stim. E-stim starts disabled with limits of 10% or less. Enable it only once the electrodes are placed.
 
@@ -91,17 +90,17 @@ Saved profiles keep your values. While a session drives a toy, its motors never 
 
 The toy holds its last level through rest intervals, slide changes and loading, so it doesn't stop and restart during a session. **Pause**, **Pause clip**, **Stop devices** and ending the session stop it. **Stop devices** keeps toys still for the rest of that session.
 
-The connection stays open after a session. If it drops, the app tries again every 3 seconds and a running session picks the toys back up. **Stop reconnecting** or **Disconnect** ends that. Turning a toy off removes it from the list. An error from Intiface about one command shows in the status line without disconnecting you.
+The connection stays open after a session. If Intiface Central disconnects, the app tries again every 3 seconds so a running session can pick the toys back up. **Stop reconnecting** or **Disconnect** ends that. If Direct Bluetooth disconnects, connect and scan again. Turning a toy off removes it from the list.
 
 If the app stops responding for 30 seconds, output pauses until it responds again.
 
 All enabled toys take part when you start a session. One that disconnects and pairs again mid-session can rejoin if its saved profile was included at the start. A new toy joins at the next session.
 
-Profiles are matched by model and Intiface display name, using the [Buttplug v3 device list](https://buttplug.io/docs/spec-v3/spec/enumeration/). Two toys of the same model with the same name share a profile. Give them different display names in Intiface to save separate settings. A new name creates a new profile.
+Profiles are matched by the reported name and supported controls, using the [Buttplug v3 device list](https://buttplug.io/docs/spec-v3/spec/enumeration/). Toys with matching profiles share settings. Intiface Central supports setting distinct display names to keep separate profiles.
 
 ## Get a Gelbooru API key
 
-The key is optional. You can search Gelbooru without an account through **Search page**, and e621 searches need no key or login. A Gelbooru key gives you API search with up to 100 results at a time, compared with 42 for a public page.
+Choose a site from the **Source** dropdown in **Booru**. e621 and Yande.re searches require no account. You can search Gelbooru without an account through **Search page**. A Gelbooru key enables API search with up to 100 results at a time, compared with 42 for a public page.
 
 1. Create a [Gelbooru](https://gelbooru.com/) account if you don't have one.
 2. In the app, open **Booru**, choose **Gelbooru** and click **Sign in to Gelbooru API (optional)**.
@@ -111,6 +110,10 @@ The key is optional. You can search Gelbooru without an account through **Search
 6. Click **Sign in**, then use **Search**.
 
 Treat the key like a password. The app sends it only to Gelbooru, keeps it in memory and leaves it out of the settings file, so you'll paste it again after you quit or sign out. The options page also opens for guests, but the empty key shown there won't work.
+
+## Get a Rule34.xxx API key
+
+Select **Rule34.xxx** in **Booru**, then open **Rule34.xxx Account Options**. Generate an API key in your account settings. Paste the full credentials line into **API key**, or enter the key and numeric user ID separately. Click **Sign in**, then search by tag. BooruController keeps the key in memory for the current run.
 
 ## Features
 
@@ -128,7 +131,9 @@ In Edge and Endurance you can switch off **Rest intervals**, the elapsed timer a
 
 ### Booru search
 
-Open **Booru**, choose a site and enter tags separated by spaces. Each search adds to the list, up to 1,000 items, and searches from both sites stack. The form folds away after a search. **Edit search** reopens it and **Clear list** starts over. Turn on **Use results for sessions** to play the list in any mode. **Both** mixes in your local media.
+Open **Booru**, choose a source and enter tags separated by spaces. Scroll through the thumbnails and use **Load page** at the bottom to add the next page. Results can stack across sources, up to 1,000 items. **Edit search** reopens the form.
+
+Select the items you want, then click **Save for session**. You can keep browsing and update your selection from the Booru tab. **Preview** opens one item full screen. **Clear results** clears the gallery and its checkboxes while keeping the saved set available until you quit. The **Both** media source mixes the saved set with your local library.
 
 **Animated only** adds an animated tag and keeps supported videos and GIFs. The app applies no rating filter of its own and leaves any rating tags you type alone. Content a site hides from guests stays hidden.
 
@@ -142,7 +147,7 @@ Open **Booru**, choose a site and enter tags separated by spaces. Each search ad
 
 **Private browser and folder import** has three options:
 
-- **Open private browser** opens the selected site in Chrome or Chromium with a fresh profile that is deleted on close. Extensions, sync, Safe Browsing and cross-site cookies are off, and Chrome's sandbox stays on. A local proxy only allows HTTPS to Gelbooru, e621 and their media hosts. If a connection is blocked, it never falls back to your normal browser. Files you download there go to the Booru list until you quit.
+- **Open private browser** opens the selected site in Chrome or Chromium with a fresh profile that is deleted on close. Extensions, sync, Safe Browsing and cross-site cookies are off, and Chrome's sandbox stays on. A local proxy allows HTTPS to supported Booru sites and media hosts. Files you download there go to the Booru list until you quit.
 - **Watch Downloads** imports new files with names like `gelbooru_1234.webm` from your Downloads folder.
 - **Watch dedicated folder…** imports all new supported media from a folder you choose.
 
@@ -156,13 +161,13 @@ Videos play in full during sessions. The timer can't end a slide while its clip 
 
 **Background music** uses [Spotify Soloist](https://developer.spotify.com/personal/documentation/soloist). Open **Player** and choose **Install Spotify Soloist** to download the signed Apple Silicon build directly from Spotify. Use **Get a Spotify Soloist API key** to create a key with your Spotify Premium account. Paste it into the masked field and choose **Start Spotify Soloist**. In Spotify on the same network, select **Controller** in the device picker and play a track. Soloist keeps the key and pairing in its private local data directory for later starts. Use **Update Spotify Soloist** when Spotify releases a newer build. The Player page shows the current track, artist, elapsed time, and playback controls. BooruController can still pause and resume Spotify during sessions. The pacing tick and video volume have separate controls.
 
-Starting a session downloads the online items in order in the background so later slides open without waiting, and stops after about 20 GiB. Later items download when you reach them. Each GIF or video can be up to 8 GiB, and stills viewed directly up to 24 MiB. Long video lists can use a lot of disk space until you quit. The timer waits while a Gelbooru post is being looked up. With slideshow motion on, it also waits for loading. With motion off, it keeps running.
+Before a session begins, BooruController downloads every online file and checks that each still image or video can be decoded. If any item fails, the session stays in setup. During playback, adjacent items are prepared in advance, and the current frame stays visible until the next image or video is ready. Video data is streamed from local storage during playback. Each GIF or video can be up to 8 GiB, and cached downloads use temporary disk space until the app quits.
 
 Videos and GIFs display at 30 fps within 1280 by 800 pixels. e621 videos use a smaller version when the site has one.
 
 ### Slideshow motion
 
-Choose **Session → Slideshow** and a motion mode. Motion starts **Off** each time you open the app, and your mode and scripts are kept only until you quit. To preview without moving a toy, disable it on the Intiface page. The meter shows the requested level before your limits are applied.
+Choose **Session → Slideshow** and a motion mode. Motion starts **Off** each time you open the app, and your mode and scripts are kept only until you quit. To preview without moving a toy, disable it on the **Devices** page. The meter shows the requested level before your limits are applied.
 
 - **Random** makes a new pattern for each slide. Pause and click **Save pattern…** to save it as a .funscript you can edit in Pawscript.
 - **Media sync** estimates activity in videos and GIFs from changes in the picture. The busier the scene, the faster the motors run. Cuts and flashes can affect it. Still images get a random pattern.
@@ -204,7 +209,7 @@ Search results stay in memory, and your picture library only holds local files. 
 
 ## Build it yourself
 
-Run `cargo test --locked`, then `./package.sh`. The script builds a release and ad hoc signs the app. Cargo may download public Rust dependencies the first time. You don't need a toy or the Linux executable to build or test, because the Intiface tests use a local mock.
+Run `cargo test --locked`, then `./package.sh`. The script builds a release and ad hoc signs the app. Cargo may download public Rust dependencies the first time. The tests use a mock Intiface server and a simulated device in the embedded Buttplug server.
 
 The icons are already built. To change them, replace `packaging/app-icon.png` (Finder, Dock and window icon) or `packaging/mascot.png` (in-app header) with a square PNG and run `swift packaging/icon.swift` on macOS before rebuilding. The header's blink and teary cels are separate files, `packaging/brand-blink.png` and `packaging/brand-sad.png`.
 

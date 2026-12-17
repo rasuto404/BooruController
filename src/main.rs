@@ -3,6 +3,7 @@ mod browser;
 mod cleanup;
 mod device;
 mod downloads;
+mod gallery;
 mod game;
 mod guest;
 mod library;
@@ -10,10 +11,11 @@ mod mascot;
 mod media;
 mod motion;
 mod player;
+mod preparation;
 mod spotify;
 
-use booru::{GelbooruLogin, Site};
-use device::{Client, Device, Drive, Event, Kind, Limits, Profile, Signal};
+use booru::{ApiLogin, Site};
+use device::{Client, ConnectionMode, Device, Drive, Event, Kind, Limits, Profile, Signal};
 use eframe::egui::*;
 use game::{Game, Mode, Mood, Options, Phase, Pulse};
 use library::{Library, Preview, collect_images};
@@ -46,6 +48,7 @@ struct Settings {
     limits: Limits,
     profiles: BTreeMap<String, Profile>,
     preview_changes: bool,
+    connection_mode: ConnectionMode,
     server: String,
     volume: f32,
     soloist_executable: Option<PathBuf>,
@@ -55,6 +58,7 @@ impl Default for Settings {
         Self {
             options: Options::default(),
             photos: Library::default(),
+            connection_mode: ConnectionMode::default(),
             server: "ws://127.0.0.1:12345".into(),
             limits: Limits::default(),
             profiles: BTreeMap::new(),
@@ -92,21 +96,34 @@ enum PictureSource {
     Both,
 }
 enum BooruResult {
-    SignIn(Result<(), String>),
-    Search(Site, Result<Vec<String>, String>),
-    Page(guest::Options, Result<Vec<String>, String>),
+    SignIn(Site, Result<(), String>),
+    Search(BooruQuery, Result<booru::SearchPage, String>),
+}
+#[derive(Clone)]
+struct BooruQuery {
+    site: Site,
+    tags: String,
+    public: bool,
+    options: guest::Options,
+    page: usize,
+    limit: usize,
 }
 #[derive(Default)]
 struct SearchFilters {
     tags: String,
     animated: bool,
 }
+#[derive(Default)]
+struct BooruAccount {
+    login: ApiLogin,
+    show_login: bool,
+    signed_in: bool,
+}
 struct BooruView {
     site: Site,
     source: PictureSource,
-    filters: [SearchFilters; 2],
+    filters: [SearchFilters; Site::ALL.len()],
     display_all: bool,
-    show_login: bool,
     edit_search: bool,
     page_number: usize,
     applied: guest::Options,
@@ -116,10 +133,15 @@ struct BooruView {
     watch: Option<downloads::Watch>,
     browser: Option<browser::Browser>,
     browser_downloads: Option<tempfile::TempDir>,
-    login: GelbooruLogin,
-    signed_in: bool,
+    accounts: [BooruAccount; Site::ALL.len()],
     job: Option<std::sync::mpsc::Receiver<BooruResult>>,
+    next_query: Option<BooruQuery>,
     results: Vec<String>,
+    thumbnails: BTreeMap<String, String>,
+    selected: BTreeSet<String>,
+    saved: Option<Vec<String>>,
+    gallery: gallery::Thumbnails,
+    reveal_result: Option<usize>,
     index: usize,
     status: String,
 }
@@ -130,7 +152,6 @@ impl Default for BooruView {
             source: PictureSource::Local,
             filters: Default::default(),
             display_all: false,
-            show_login: false,
             edit_search: false,
             page_number: 1,
             applied: guest::Options::default(),
@@ -140,10 +161,15 @@ impl Default for BooruView {
             watch: None,
             browser: None,
             browser_downloads: None,
-            login: GelbooruLogin::default(),
-            signed_in: false,
+            accounts: Default::default(),
             job: None,
+            next_query: None,
             results: Vec::new(),
+            thumbnails: BTreeMap::new(),
+            selected: BTreeSet::new(),
+            saved: None,
+            gallery: gallery::Thumbnails::default(),
+            reveal_result: None,
             index: 0,
             status: String::new(),
         }
@@ -227,7 +253,7 @@ impl BooruView {
             if action(ui, "Open private browser").clicked() {
                 let url = match self.site {
                     Site::Gelbooru => guest::page_url(&self.query(), self.page_number),
-                    Site::E621 => booru::e621_browser_search(&self.query()),
+                    site => booru::browser_search(site, &self.query()),
                 };
                 self.open_private(ui.ctx(), &url);
             }
@@ -310,35 +336,59 @@ impl BooruView {
         }
     }
     fn run(&mut self, ctx: &Context, sign_in: bool) {
+        let query = self.search_query();
+        if !sign_in {
+            self.next_query = None;
+        }
+        self.start_query(ctx, query, sign_in);
+    }
+
+    fn search_query(&self) -> BooruQuery {
+        let public =
+            self.site == Site::Gelbooru && !self.accounts[Site::Gelbooru as usize].signed_in;
+        BooruQuery {
+            site: self.site,
+            tags: self.query(),
+            public,
+            options: self.guest_options(),
+            page: if public { self.page_number } else { 1 },
+            limit: if public { self.guest_limit } else { self.limit },
+        }
+    }
+
+    fn start_query(&mut self, ctx: &Context, query: BooruQuery, sign_in: bool) {
+        let site = query.site;
+        let account = &self.accounts[site as usize];
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
-        let login = if self.site == Site::Gelbooru && (sign_in || self.signed_in) {
-            self.login.clone()
+        let login = if site.account_options().is_some() && (sign_in || account.signed_in) {
+            account.login.clone()
         } else {
-            GelbooruLogin::default()
+            ApiLogin::default()
         };
-        let site = self.site;
-        let public = site == Site::Gelbooru && !self.signed_in && !sign_in;
-        let options = self.guest_options();
-        let (page, page_size) = (self.page_number, self.guest_limit);
-        let (tags, limit) = (self.query(), self.limit);
         self.job = Some(rx);
         self.status = if sign_in {
-            "Checking Gelbooru account…"
+            format!("Checking {} account…", site.label())
         } else {
-            "Searching…"
-        }
-        .into();
+            format!("Loading {} page {}…", site.label(), query.page)
+        };
         std::thread::spawn(move || {
             let result = if sign_in {
-                BooruResult::SignIn(booru::sign_in(&login))
-            } else if public {
-                BooruResult::Page(options, guest::search(&tags, options, page, page_size))
+                BooruResult::SignIn(site, booru::sign_in(site, &login))
             } else {
-                BooruResult::Search(
-                    site,
-                    booru::search_with_options(site, &tags, limit, &login, options.display_all),
-                )
+                let results = if query.public {
+                    guest::search(&query.tags, query.options, query.page, query.limit)
+                } else {
+                    booru::search_with_options(
+                        site,
+                        &query.tags,
+                        query.page,
+                        query.limit,
+                        &login,
+                        query.options.display_all,
+                    )
+                };
+                BooruResult::Search(query, results)
             };
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -350,51 +400,61 @@ impl BooruView {
         };
         self.job = None;
         match result {
-            BooruResult::SignIn(Ok(())) => {
+            BooruResult::SignIn(site, Ok(())) => {
                 self.watch = None;
-                self.signed_in = true;
-                self.status = "Signed in to Gelbooru for this run.".into();
+                self.next_query = None;
+                self.accounts[site as usize].signed_in = true;
+                self.status = format!("Signed in to {} for this run.", site.label());
             }
-            BooruResult::Page(options, Ok(results)) => {
-                self.watch = None;
-                self.applied = options;
-                let added = self.stack(results);
-                self.status = format!(
-                    "Added {added} posts from page {} · {} in list.",
-                    self.page_number,
-                    self.results.len()
-                );
-                self.edit_search = false;
-            }
-            BooruResult::Page(_, Err(error))
-            | BooruResult::SignIn(Err(error))
-            | BooruResult::Search(_, Err(error)) => {
-                if error == booru::CREDENTIAL_ERROR {
-                    self.signed_in = false;
-                    self.login.api_key = String::new();
-                    self.results.clear();
-                    self.index = 0;
+            BooruResult::SignIn(site, Err(error)) => self.search_error(site, error),
+            BooruResult::Search(query, Err(error)) => self.search_error(query.site, error),
+            BooruResult::Search(mut query, Ok(page)) => {
+                if query.public {
+                    self.watch = None;
+                    self.applied = query.options;
                 }
-                self.status = error
-            }
-            BooruResult::Search(site, Ok(results)) => {
-                let results = if self.filters().animated {
-                    results
-                        .into_iter()
-                        .filter(|p| media::format(p).is_some())
-                        .collect::<Vec<_>>()
-                } else {
-                    results
-                };
-                let added = self.stack(results);
+                let mut keys = Vec::new();
+                for post in page.posts {
+                    if !query.public && query.options.animated && media::format(&post.key).is_none()
+                    {
+                        continue;
+                    }
+                    if self.thumbnails.len() < MAX_RESULTS
+                        && let Some(thumbnail) = post.thumbnail
+                    {
+                        self.thumbnails.insert(post.key.clone(), thumbnail);
+                    }
+                    keys.push(post.key);
+                }
+                let added = self.stack(keys);
+                if added > 0 {
+                    self.reveal_result = Some(self.index);
+                }
                 self.status = format!(
-                    "Added {added} items from {} · {} in list.",
-                    site.label(),
-                    self.results.len()
+                    "{added} added from {} page {}.",
+                    query.site.label(),
+                    query.page
                 );
+                query.page += 1;
+                self.next_query =
+                    (page.has_more && query.page <= 10_000 && self.results.len() < MAX_RESULTS)
+                        .then_some(query);
                 self.edit_search = false;
             }
         }
+    }
+
+    fn search_error(&mut self, site: Site, error: String) {
+        if matches!(
+            error.as_str(),
+            booru::CREDENTIAL_ERROR | booru::RULE34_CREDENTIAL_ERROR
+        ) {
+            let account = &mut self.accounts[site as usize];
+            account.signed_in = false;
+            account.login.api_key.clear();
+            self.next_query = None;
+        }
+        self.status = error;
     }
     // New searches add to the list instead of replacing it. Shows the first new item.
     fn stack(&mut self, results: Vec<String>) -> usize {
@@ -475,7 +535,11 @@ struct App {
     page: Page,
     fullscreen: bool,
     game: Option<Game>,
+    preparation: Option<preparation::Preparation>,
     preview: Preview,
+    upcoming: BTreeMap<String, Preview>,
+    session_frame: Option<TextureHandle>,
+    waiting_for_media: bool,
     reset: cleanup::Review,
     trashing: Option<std::sync::mpsc::Receiver<cleanup::Report>>,
     // Set once the quit prompt is confirmed, so the next close request goes through.
@@ -634,7 +698,11 @@ impl App {
             page: Page::Session,
             fullscreen: false,
             game: None,
+            preparation: None,
             preview: Preview::default(),
+            upcoming: BTreeMap::new(),
+            session_frame: None,
+            waiting_for_media: false,
             reset: cleanup::Review::default(),
             trashing: None,
             quitting: false,
@@ -796,7 +864,8 @@ impl App {
         for event in events {
             match event {
                 Event::List(devices) => {
-                    self.keep_alive = true;
+                    self.keep_alive =
+                        self.settings.connection_mode == ConnectionMode::IntifaceCentral;
                     self.set_devices(devices);
                     if !self.scanning {
                         self.status = format!("Connected · {} device(s)", self.devices.len());
@@ -824,7 +893,11 @@ impl App {
         if let Some(at) = self.reconnect_at {
             if Instant::now() >= at {
                 self.reconnect_at = None;
-                self.client = Some(Client::connect(self.settings.server.clone()));
+                self.client = Some(Client::connect(
+                    self.settings.connection_mode,
+                    self.settings.server.clone(),
+                ));
+                self.status = "Connecting…".into();
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
@@ -863,12 +936,6 @@ impl App {
             if self.booru.results.contains(&file) || self.settings.photos.hidden.contains(&file) {
                 continue;
             }
-            if self.booru.source != PictureSource::Local
-                && let Some(game) = &mut self.game
-                && !game.deck.contains(&file)
-            {
-                game.deck.push(file.clone());
-            }
             self.booru.results.push(file);
             added += 1;
         }
@@ -889,7 +956,14 @@ impl App {
             Vec::new()
         };
         if remote {
-            deck.extend(self.booru.results.iter().cloned());
+            deck.extend(
+                self.booru
+                    .saved
+                    .as_ref()
+                    .unwrap_or(&self.booru.results)
+                    .iter()
+                    .cloned(),
+            );
         }
         let mut seen = std::collections::HashSet::new();
         deck.retain(|path| {
@@ -898,24 +972,17 @@ impl App {
         deck
     }
 
-    fn start(&mut self) {
+    fn build_session(&mut self) -> Option<Game> {
         let deck = self.session_pictures();
         if deck.is_empty()
             && (self.booru.source == PictureSource::Booru
                 || self.settings.options.mode == Mode::Slideshow)
         {
             self.notice = "Add local pictures or load Booru search results before starting.".into();
-            return;
+            return None;
         }
         self.notice.clear();
-        self.stop_output();
-        self.session_keys = self.enabled_devices().map(|d| d.key.clone()).collect();
-        self.last = Instant::now();
-        self.motion.reset();
-        if self.settings.options.mode == Mode::Slideshow && self.motion.mode != motion::Mode::Off {
-            self.preview.clear_media();
-        }
-        self.game = Some(Game::new(
+        Some(Game::new(
             self.settings.options.clone(),
             deck,
             self.settings
@@ -928,11 +995,45 @@ impl App {
                 })
                 .cloned(),
             game::cues(),
-        ));
-        // Download every online item now so slides do not wait mid-session.
-        let game = self.game.as_ref().unwrap();
-        let ahead = game.deck[game.pos..].iter().chain(&game.deck[..game.pos]);
-        booru::prefetch(ahead.cloned().collect(), self.booru.applied);
+        ))
+    }
+
+    fn begin_session(&mut self, game: Game, preview: Preview) {
+        self.stop_output();
+        self.session_keys = self.enabled_devices().map(|d| d.key.clone()).collect();
+        self.last = Instant::now();
+        self.motion.reset();
+        self.upcoming.clear();
+        self.session_frame = None;
+        self.waiting_for_media = false;
+        self.preview = preview;
+        self.game = Some(game);
+    }
+
+    fn start(&mut self, ctx: &Context) {
+        if let Some(game) = self.build_session() {
+            self.stop_output();
+            self.preparation = Some(preparation::Preparation::start(ctx, game, self.booru.applied));
+        }
+    }
+
+    fn poll_preparation(&mut self, ctx: &Context) {
+        if let Some(mut preparation) = self.preparation.take() {
+            match preparation.poll(ctx) {
+                Ok(true) => self.begin_session(preparation.game.take().unwrap(), std::mem::take(&mut preparation.first)),
+                Ok(false) => self.preparation = Some(preparation),
+                Err(err) => self.notice = err,
+            }
+        }
+    }
+
+    fn end_session(&mut self) {
+        self.game = None;
+        self.upcoming.clear();
+        self.preview.clear_media();
+        self.session_frame = None;
+        self.waiting_for_media = false;
+        self.stop_output();
     }
 
     fn drive_requests(&self) -> Vec<Drive> {
@@ -945,7 +1046,7 @@ impl App {
                 .collect();
         };
         // Only pausing, ending or Stop devices silences a session. Pause clip counts as pausing.
-        if game.paused || self.preview.paused || game.done() || self.session_keys.is_empty() {
+        if game.paused || self.preview.paused || game.done() || self.waiting_for_media || self.session_keys.is_empty() {
             return vec![];
         }
         let Some(value) = self.session_signal().or(self.hold) else {
@@ -998,7 +1099,7 @@ impl App {
                 }
             }
             let clip = self.preview.clip_playing(game.image());
-            let beat = game.update(delta, clip);
+            let beat = !self.waiting_for_media && game.update(delta, clip);
             if game.slide_serial != serial
                 && let Some(movie) = &mut self.preview.movie
             {
@@ -1147,6 +1248,10 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &Context) {
+        if self.preparation.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.preparation = None;
+            return;
+        }
         if ctx.wants_keyboard_input() && !self.fullscreen {
             return;
         }
@@ -1182,9 +1287,7 @@ impl App {
         }
         let Some(game) = &mut self.game else { return };
         if pressed(Key::Escape) {
-            self.game = None;
-            booru::stop_prefetch();
-            self.stop_output();
+            self.end_session();
             return;
         }
         if pressed(Key::P) || pressed(Key::Space) {
@@ -1250,7 +1353,7 @@ fn nav(ui: &mut Ui, page: &mut Page) {
                     (Page::Pictures, "Pictures"),
                     (Page::Booru, "Booru"),
                     (Page::Player, "Player"),
-                    (Page::Intiface, "Intiface"),
+                    (Page::Intiface, "Devices"),
                 ] {
                     let selected = *page == dest;
                     let amount = if ui.style().animation_time == 0. {
@@ -1323,7 +1426,7 @@ impl App {
             self.heading(ui, "Session setup");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action(ui, "Start session").clicked() {
-                    self.start();
+                    self.start(ui.ctx());
                 }
             });
         });
@@ -1574,7 +1677,7 @@ impl App {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Intiface settings").clicked() {
+            if ui.button("Device settings").clicked() {
                 self.page = Page::Intiface;
             }
             secondary(
@@ -1582,7 +1685,7 @@ impl App {
                 if self.enabled_devices().next().is_some() {
                     "Output enabled within device limits."
                 } else {
-                    "Preview only. Connect or enable a device in Intiface settings."
+                    "Preview only. Connect or enable a device in Device settings."
                 },
             );
         });
@@ -1709,13 +1812,10 @@ impl App {
     fn booru(&mut self, ui: &mut Ui) {
         self.heading(ui, "Booru media");
         let busy = self.booru.job.is_some();
-        if !self.booru.results.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(self.booru.site.label())
-                        .color(ORANGE)
-                        .strong(),
-                );
+        let has_results = !self.booru.results.is_empty();
+        let mut scroll_top = false;
+        ui.horizontal_wrapped(|ui| {
+            if has_results {
                 let label = if self.booru.edit_search {
                     "Hide search"
                 } else {
@@ -1723,60 +1823,181 @@ impl App {
                 };
                 if ui.add_enabled(!busy, Button::new(label)).clicked() {
                     self.booru.edit_search = !self.booru.edit_search;
+                    scroll_top = self.booru.edit_search;
                 }
-                if !self.booru.edit_search {
-                    secondary(ui, &self.booru.status);
-                }
-            });
-        }
-        let expanded = self.booru.results.is_empty() || self.booru.edit_search || busy;
-        if expanded {
-            self.search_panel(ui, busy);
-        }
-        if !self.booru.results.is_empty() {
-            let count = self.booru.results.len();
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Previous").clicked() {
-                    self.browse_skip(true);
-                }
-                ui.label(format!("{} / {count}", self.booru.index + 1));
-                if ui.button("Next").clicked() {
-                    self.browse_skip(false);
+                if ui.button("Select loaded").clicked() {
+                    self.booru
+                        .selected
+                        .extend(self.booru.results.iter().cloned());
                 }
                 if ui
-                    .button("Full screen")
-                    .on_hover_text("F or double-click")
+                    .add_enabled(
+                        !self.booru.selected.is_empty(),
+                        Button::new("Clear selection"),
+                    )
                     .clicked()
                 {
-                    self.full_view(ui.ctx(), true);
+                    self.booru.selected.clear();
                 }
-                if action(ui, "Use results for sessions").clicked() {
-                    self.booru.source = PictureSource::Booru;
-                    self.page = Page::Session;
-                }
-                if ui.button("Clear list").clicked() {
+                ui.add_enabled_ui(!self.booru.selected.is_empty(), |ui| {
+                    if action(ui, "Save for session").clicked() {
+                        self.save_booru_selection();
+                    }
+                });
+                if ui
+                    .add_enabled(!busy, Button::new("Clear results"))
+                    .clicked()
+                {
                     self.booru.results.clear();
+                    self.booru.selected.clear();
+                    self.booru.thumbnails.clear();
+                    self.booru.gallery = gallery::Thumbnails::default();
+                    self.booru.next_query = None;
+                    self.booru.reveal_result = None;
                     self.booru.index = 0;
                     self.booru.status.clear();
+                    scroll_top = true;
+                }
+                secondary(ui, &format!("{} selected", self.booru.selected.len()));
+            }
+            if let Some(saved) = &self.booru.saved {
+                ui.colored_label(MINT, format!("{} saved for session", saved.len()));
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        if !self.booru.status.is_empty() {
+            secondary(ui, &self.booru.status);
+        }
+        let mut scroll = ScrollArea::vertical()
+            .id_salt("booru-gallery")
+            .auto_shrink([false, false]);
+        if scroll_top {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show(ui, |ui| {
+            if self.booru.results.is_empty() || self.booru.edit_search {
+                self.search_panel(ui, busy);
+            }
+            self.booru_gallery(ui);
+            if let Some(query) = self.booru.next_query.clone()
+                && ui
+                    .add_enabled(!busy, Button::new(format!("Load page {}", query.page)))
+                    .clicked()
+            {
+                self.booru.start_query(ui.ctx(), query, false);
+            }
+        });
+    }
+
+    fn save_booru_selection(&mut self) {
+        let selected: Vec<_> = self
+            .booru
+            .results
+            .iter()
+            .filter(|path| self.booru.selected.contains(*path))
+            .cloned()
+            .collect();
+        if !selected.is_empty() {
+            self.booru.saved = Some(selected);
+            if self.booru.source == PictureSource::Local {
+                self.booru.source = PictureSource::Booru;
+            }
+        }
+    }
+
+    fn booru_gallery(&mut self, ui: &mut Ui) {
+        let gap = ui.spacing().item_spacing.x;
+        let columns = ((ui.available_width() + gap) / (160. + gap))
+            .floor()
+            .max(1.) as usize;
+        let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
+        self.booru.gallery.poll(ui.ctx());
+        let reveal = self.booru.reveal_result.take();
+        let mut preview = None;
+        for (row, items) in self.booru.results.chunks(columns).enumerate() {
+            ui.horizontal(|ui| {
+                for (column, key) in items.iter().enumerate() {
+                    ui.push_id(key, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 140.),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                ui.set_width(width);
+                                let mut selected = self.booru.selected.contains(key);
+                                let (tile, click) =
+                                    ui.allocate_exact_size(vec2(width, 112.), Sense::click());
+                                if reveal == Some(row * columns + column) {
+                                    ui.scroll_to_rect(tile, Some(Align::Min));
+                                }
+                                if ui.is_rect_visible(tile) {
+                                    ui.painter().rect_filled(tile, 8, CARD);
+                                    let video = media::format(key).is_some_and(|fmt| fmt != "gif");
+                                    let thumb =
+                                        self.booru.thumbnails.get(key).map(String::as_str).or_else(
+                                            || {
+                                                (!video && !guest::is_post(key))
+                                                    .then_some(key.as_str())
+                                            },
+                                        );
+                                    if let Some(texture) = thumb
+                                        .and_then(|path| self.booru.gallery.get(ui.ctx(), path))
+                                    {
+                                        let size = texture.size_vec2();
+                                        let inner = tile.shrink(5.);
+                                        let scale =
+                                            (inner.width() / size.x).min(inner.height() / size.y);
+                                        Image::new(texture).corner_radius(5).paint_at(
+                                            ui,
+                                            Rect::from_center_size(tile.center(), size * scale),
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            tile.center(),
+                                            Align2::CENTER_CENTER,
+                                            if video { "Video" } else { "Media" },
+                                            FontId::proportional(13.),
+                                            MUTED,
+                                        );
+                                    }
+                                    if selected || click.hovered() {
+                                        ui.painter().rect_stroke(
+                                            tile,
+                                            8,
+                                            Stroke::new(
+                                                2_f32,
+                                                if selected { MINT } else { BORDER },
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                }
+                                if click.on_hover_text("Toggle selection").clicked() {
+                                    selected = !selected;
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut selected, "Select");
+                                    if ui.small_button("Preview").clicked() {
+                                        preview = Some(row * columns + column);
+                                    }
+                                });
+                                if selected != self.booru.selected.contains(key) {
+                                    if selected {
+                                        self.booru.selected.insert(key.clone());
+                                    } else {
+                                        self.booru.selected.remove(key);
+                                    }
+                                }
+                            },
+                        );
+                    });
                 }
             });
-            if let Some(path) = self.booru.results.get(self.booru.index) {
-                self.preview.update(ui.ctx(), Some(path), false);
-                if self.preview.movie.is_some() {
-                    ui.horizontal_wrapped(|ui| self.clip_controls(ui));
-                }
-                let reserve = if self.preview.movie.is_some() {
-                    310.
-                } else {
-                    270.
-                };
-                let h = if expanded {
-                    300.
-                } else {
-                    (ui.ctx().screen_rect().height() - reserve).clamp(260., 960.)
-                };
-                self.stage(ui, h, false);
-            }
+        }
+        if let Some(index) = preview {
+            self.booru.index = index;
+            self.full_view(ui.ctx(), true);
         }
     }
 
@@ -1792,30 +2013,30 @@ impl App {
                 self.booru_import_settings(ui);
             }
         });
-        if busy {
-            ui.spinner();
-        }
-        if !self.booru.status.is_empty() {
-            secondary(ui, &self.booru.status);
-        }
     }
 
     fn booru_search_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             section_title(ui, "Search filters");
+            let previous = self.booru.site;
             ui.horizontal_wrapped(|ui| {
-                ui.label("Site");
-                for site in [Site::Gelbooru, Site::E621] {
-                    if ui
-                        .selectable_value(&mut self.booru.site, site, site.label())
-                        .changed()
-                    {
-                        self.booru.watch = None;
-                        self.booru.links.clear();
-                        self.booru.status.clear();
-                    }
-                }
+                let label = ui.label("Source");
+                ComboBox::from_id_salt("booru_source")
+                    .selected_text(self.booru.site.label())
+                    .show_ui(ui, |ui| {
+                        for site in Site::ALL {
+                            ui.selectable_value(&mut self.booru.site, site, site.label());
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
             });
+            if self.booru.site != previous {
+                self.booru.watch = None;
+                self.booru.next_query = None;
+                self.booru.links.clear();
+                self.booru.status.clear();
+            }
             let site = self.booru.site;
             let filters = &mut self.booru.filters[site as usize];
             ui.horizontal_wrapped(|ui| {
@@ -1833,7 +2054,9 @@ impl App {
             if site == Site::Gelbooru {
                 ui.checkbox(&mut self.booru.display_all, "Display all site content");
             }
-            let guest = site == Site::Gelbooru && !self.booru.signed_in;
+            let signed_in = self.booru.accounts[site as usize].signed_in;
+            let guest = site == Site::Gelbooru && !signed_in;
+            let needs_sign_in = site == Site::Rule34 && !signed_in;
             ui.horizontal_wrapped(|ui| {
                 if guest {
                     ui.label("Page");
@@ -1849,43 +2072,54 @@ impl App {
             if guest {
                 secondary(ui, "Gelbooru limits automated retrieval in guest mode.");
             }
-            ui.horizontal_wrapped(|ui| {
-                if action(ui, if guest { "Search page" } else { "Search" }).clicked() {
-                    self.booru.run(ui.ctx(), false);
-                }
-                if guest && ui.button("Site terms").clicked() {
-                    self.booru
-                        .open_private(ui.ctx(), "https://gelbooru.com/tos.php");
-                }
+            if needs_sign_in {
+                secondary(ui, "Sign in to the Rule34.xxx API to search in the app.");
+            }
+            ui.add_enabled_ui(!needs_sign_in, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if action(ui, if guest { "Search page" } else { "Search" }).clicked() {
+                        self.booru.run(ui.ctx(), false);
+                    }
+                    if guest && ui.button("Site terms").clicked() {
+                        self.booru
+                            .open_private(ui.ctx(), "https://gelbooru.com/tos.php");
+                    }
+                })
             });
         });
     }
 
     fn booru_import_settings(&mut self, ui: &mut Ui) {
-        if self.booru.site == Site::Gelbooru {
+        let site = self.booru.site;
+        if let Some(options_url) = site.account_options() {
             card(ui, |ui| {
-                section_title(ui, "Gelbooru account");
-                if self.booru.signed_in {
+                section_title(ui, &format!("{} account", site.label()));
+                let account = &mut self.booru.accounts[site as usize];
+                if account.signed_in {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Signed in to Gelbooru").color(MINT));
+                        ui.label(
+                            RichText::new(format!("Signed in to {}", site.label())).color(MINT),
+                        );
                         if ui.button("Sign out").clicked() {
-                            self.booru.signed_in = false;
-                            self.booru.login = GelbooruLogin::default();
-                            self.booru.results.clear();
+                            account.signed_in = false;
+                            account.login = ApiLogin::default();
+                            self.booru.next_query = None;
                             self.booru.status.clear();
                         }
                     });
                     return;
                 }
-                ui.toggle_value(
-                    &mut self.booru.show_login,
-                    "Sign in to Gelbooru API (optional)",
-                );
-                if self.booru.show_login {
+                if site == Site::Gelbooru {
+                    ui.toggle_value(
+                        &mut account.show_login,
+                        "Sign in to Gelbooru API (optional)",
+                    );
+                }
+                if site == Site::Rule34 || account.show_login {
                     ui.horizontal_wrapped(|ui| {
                         let id = ui.label("User ID");
-                        let mut field = TextEdit::singleline(&mut self.booru.login.user_id)
-                            .id(Id::new("gelbooru_user"))
+                        let mut field = TextEdit::singleline(&mut account.login.user_id)
+                            .id(Id::new(("booru_user", site as usize)))
                             .desired_width(100.)
                             .char_limit(25)
                             .show(ui);
@@ -1897,8 +2131,8 @@ impl App {
                     });
                     ui.horizontal_wrapped(|ui| {
                         let key = ui.label("API key");
-                        let mut field = TextEdit::singleline(&mut self.booru.login.api_key)
-                            .id(Id::new("gelbooru_key"))
+                        let mut field = TextEdit::singleline(&mut account.login.api_key)
+                            .id(Id::new(("booru_key", site as usize)))
                             .password(true)
                             .desired_width(210.)
                             .char_limit(512)
@@ -1906,30 +2140,25 @@ impl App {
                         field.response.clone().labelled_by(key.id);
                         field.state.clear_undoer();
                         if field.response.changed() {
-                            self.booru.status = self
-                                .booru
-                                .login
-                                .parse_paste()
-                                .unwrap_or_default()
-                                .to_owned();
+                            self.booru.status =
+                                account.login.parse_paste().unwrap_or_default().to_owned();
                         }
                     });
                     secondary(
                         ui,
                         "Paste the full API Access Credentials line into API key, or enter both fields separately. Credentials are cleared when you sign out or quit.",
                     );
+                    let complete = account.login.complete();
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(self.booru.login.complete(), Button::new("Sign in"))
-                            .clicked()
-                        {
+                        if ui.add_enabled(complete, Button::new("Sign in")).clicked() {
                             self.booru.run(ui.ctx(), true);
                         }
-                        if ui.button("Open Gelbooru Account Options").clicked() {
-                            self.booru.open_private(
-                                ui.ctx(),
-                                "https://gelbooru.com/index.php?page=account&s=options",
-                            );
+                        if site == Site::Gelbooru {
+                            if ui.button("Open Gelbooru Account Options").clicked() {
+                                self.booru.open_private(ui.ctx(), options_url);
+                            }
+                        } else {
+                            ui.hyperlink_to("Open Rule34.xxx Account Options", options_url);
                         }
                     });
                 }
@@ -2209,21 +2438,37 @@ impl App {
     }
 
     fn intiface(&mut self, ui: &mut Ui) {
-        self.heading(ui, "Intiface Central");
+        self.heading(ui, "Devices");
         card(ui, |ui| {
             section_title(ui, "Connection");
+            let can_change = self.client.is_none() && self.reconnect_at.is_none();
+            ui.add_enabled_ui(can_change, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mode = &mut self.settings.connection_mode;
+                    let previous = *mode;
+                    ui.selectable_value(mode, ConnectionMode::IntifaceCentral, "Intiface Central");
+                    ui.selectable_value(mode, ConnectionMode::DirectBluetooth, "Direct Bluetooth");
+                    if *mode != previous {
+                        self.status = "Disconnected".into();
+                        self.save_at = Some(Instant::now());
+                    }
+                });
+            });
+            let direct = self.settings.connection_mode == ConnectionMode::DirectBluetooth;
             ui.label(RichText::new(&self.status).color(if self.client.is_some() {
                 MINT
             } else {
                 MUTED
             }));
             ui.horizontal_wrapped(|ui| {
-                let address = ui.label("Server address");
-                ui.add_enabled(
-                    self.client.is_none(),
-                    TextEdit::singleline(&mut self.settings.server).desired_width(325.),
-                )
-                .labelled_by(address.id);
+                if !direct {
+                    let address = ui.label("Server address");
+                    ui.add_enabled(
+                        can_change,
+                        TextEdit::singleline(&mut self.settings.server).desired_width(325.),
+                    )
+                    .labelled_by(address.id);
+                }
                 if self.client.is_some() {
                     if ui.button("Disconnect").clicked() {
                         self.stop_output();
@@ -2241,15 +2486,24 @@ impl App {
                         self.status = "Disconnected".into();
                     }
                 } else if action(ui, "Connect").clicked() {
-                    self.client = Some(Client::connect(self.settings.server.clone()));
+                    self.client = Some(Client::connect(
+                        self.settings.connection_mode,
+                        self.settings.server.clone(),
+                    ));
                     self.status = "Connecting…".into();
                 }
             });
             secondary(
                 ui,
-                "Use the default address for the Mac repeater. Disconnect other Intiface clients before connecting.",
+                if direct {
+                    "Turn on Bluetooth and allow access if macOS asks. Disconnect your device from other apps before scanning."
+                } else {
+                    "Start Intiface Central’s server. Use the default address if it’s running on this Mac."
+                },
             );
-            if let Some(client) = &self.client {
+            if let Some(client) = &self.client
+                && self.status != "Connecting…"
+            {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(!self.scanning, Button::new("Scan for devices"))
@@ -2264,10 +2518,7 @@ impl App {
             }
         });
         if self.devices.is_empty() {
-            secondary(
-                ui,
-                "Connect a device in Intiface to see its available controls.",
-            );
+            secondary(ui, "Connect and scan to see your device controls.");
             return;
         }
         card(ui, |ui| {
@@ -2324,16 +2575,16 @@ impl App {
                         }
                     });
                     if shared {
-                        secondary(ui, "Matching devices share settings. Set distinct names in Intiface to separate them.");
+                        secondary(ui, "Devices with the same reported name and controls share settings.");
                     }
                     if d.kinds().next().is_none() {
-                        secondary(ui, "Intiface reports no supported output controls.");
+                        secondary(ui, "This device reports no supported output controls.");
                         return;
                     }
                     let reported: Vec<_> = d.kinds().map(Kind::name).collect();
                     let category = d.category();
                     ui.label(RichText::new(category.label()).color(ORANGE));
-                    secondary(ui, &format!("Intiface reports: {}. Linear and Position follow the stroke position; every other motor follows stroke speed.", reported.join(", ")));
+                    secondary(ui, &format!("{}. Linear and Position follow the stroke position. Other motors follow stroke speed.", reported.join(", ")));
                     if category == device::Category::Estim {
                         ui.colored_label(ORANGE, "E-stim starts disabled at 10%. Enable it only once the electrodes are placed, and raise limits slowly.");
                     }
@@ -2474,7 +2725,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     self.brand(ui);
-                    if self.game.is_none() && wide {
+                    if self.game.is_none() && self.preparation.is_none() && wide {
                         ui.add_space(10.);
                         nav(ui, &mut self.page);
                     }
@@ -2498,7 +2749,7 @@ impl App {
                             });
                     });
                 });
-                if self.game.is_none() && !wide {
+                if self.game.is_none() && self.preparation.is_none() && !wide {
                     nav(ui, &mut self.page);
                 }
             });
@@ -2509,23 +2760,33 @@ impl App {
                     .inner_margin(Margin::symmetric(26, 12)),
             )
             .show(ctx, |ui| {
+                if let Some(preparation) = &self.preparation {
+                    let (ready, total) = (preparation.completed(), preparation.total);
+                    self.heading(ui, "Preparing session media");
+                    ui.add(ProgressBar::new(ready as f32 / total.max(1) as f32)
+                        .text(format!("{ready} of {total} ready")));
+                    if ui.button("Cancel").clicked() {
+                        self.preparation = None;
+                    }
+                    return;
+                }
+                if self.game.is_none() && self.page == Page::Booru {
+                    self.booru(ui);
+                    return;
+                }
                 ScrollArea::vertical()
                     .id_salt(("screen", self.page, self.game.is_some()))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let alpha = appearance(
-                            ui,
-                            Id::new("main-surface"),
-                            (self.page, self.game.is_some()),
-                        );
-                        ui.multiply_opacity(alpha);
                         if self.game.is_some() {
                             self.play(ui);
                         } else {
+                            let alpha = appearance(ui, Id::new("main-surface"), self.page);
+                            ui.multiply_opacity(alpha);
                             match self.page {
                                 Page::Session => self.setup(ui),
                                 Page::Pictures => self.pictures(ui),
-                                Page::Booru => self.booru(ui),
+                                Page::Booru => unreachable!("Booru has its own scroll area"),
                                 Page::Player => self.player(ui),
                                 Page::Intiface => self.intiface(ui),
                             }
@@ -2538,6 +2799,7 @@ impl App {
     }
 
     fn play(&mut self, ui: &mut Ui) {
+        self.update_session_preview(ui.ctx());
         let game = self.game.as_ref().unwrap();
         let phase = game.phase;
         let paused = game.paused;
@@ -2665,11 +2927,6 @@ impl App {
                         }
                     });
                 }
-                self.preview.update(
-                    ui.ctx(),
-                    image.as_deref(),
-                    self.game.as_ref().unwrap().paused,
-                );
                 if image.is_some() {
                     self.photo(ui, (ui.available_height() - 95.).clamp(140., 500.));
                 }
@@ -2705,9 +2962,7 @@ impl App {
             "Space  pause   ·   A / D  pictures   ·   M  tick   ·   Esc  end",
         );
         if back {
-            self.game = None;
-            booru::stop_prefetch();
-            self.stop_output();
+            self.end_session();
         }
     }
 }
@@ -2729,6 +2984,7 @@ impl eframe::App for App {
         self.booru.poll_browser(ctx);
         self.preview.guest_options(self.booru.applied);
         self.poll_downloads();
+        self.poll_preparation(ctx);
         if let Some(files) = self.import.as_ref().and_then(|job| job.try_recv().ok()) {
             self.notice = format!("Added {} pictures.", self.settings.photos.merge(files));
             self.import = None;
@@ -2744,9 +3000,15 @@ impl eframe::App for App {
         }
         self.tick_settings(ctx, settings_path);
         self.update_game(ctx);
+        if self.game.is_some() && let Some(error) = self.preview.error.clone() {
+            self.end_session();
+            self.full_view(ctx, false);
+            self.notice = format!("Session ended because media became unavailable. {error}");
+        }
         self.reset_dialog(ctx);
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.preparation = None;
         self.stop_output();
         if let Some(client) = &self.spotify {
             client.send(spotify::Request::Quit);
@@ -2811,20 +3073,28 @@ fn main() -> eframe::Result<()> {
 mod ui_tests {
     use super::*;
 
+    fn start_test_session(app: &mut App) {
+        let game = app.build_session().unwrap();
+        app.begin_session(game, Preview::default());
+    }
+
     fn connected(index: u64) -> Arc<Device> {
         Device::parse(&serde_json::json!({"DeviceName":"Test device","DeviceIndex":index,"DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Vibrate"}]}})).unwrap()
     }
 
-    fn render_form(ctx: &Context, app: &mut App, events: Vec<eframe::egui::Event>) -> String {
+    fn booru_output(ctx: &Context, app: &mut App, events: Vec<eframe::egui::Event>) -> FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 710.))),
             events,
             ..Default::default()
         };
-        let output = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             CentralPanel::default().show(ctx, |ui| app.booru(ui));
-        });
-        output
+        })
+    }
+
+    fn render_form(ctx: &Context, app: &mut App, events: Vec<eframe::egui::Event>) -> String {
+        booru_output(ctx, app, events)
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
@@ -2833,6 +3103,35 @@ mod ui_tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn click_booru(ctx: &Context, app: &mut App, label: &str) {
+        let output = booru_output(ctx, app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing Booru control {label}"));
+        for pressed in [true, false] {
+            booru_output(
+                ctx,
+                app,
+                vec![
+                    eframe::egui::Event::PointerMoved(pos),
+                    eframe::egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
     }
 
     fn deliver(app: &mut App, reply: BooruResult) {
@@ -2938,7 +3237,7 @@ mod ui_tests {
     fn gelbooru_form_masks_paste_and_handles_rejection_and_success() {
         let ctx = Context::default();
         let mut app = App::with_settings(Settings::default());
-        app.booru.show_login = true;
+        app.booru.accounts[Site::Gelbooru as usize].show_login = true;
         let form = render_form(&ctx, &mut app, vec![]);
         for label in [
             "User ID",
@@ -2948,12 +3247,15 @@ mod ui_tests {
         ] {
             assert!(form.contains(label), "{form}");
         }
-        ctx.memory_mut(|m| m.request_focus(Id::new("gelbooru_key")));
+        ctx.memory_mut(|m| m.request_focus(Id::new(("booru_key", Site::Gelbooru as usize))));
         let event = eframe::egui::Event::Paste("&api_key=DummySecret&user_id=123".into());
         assert!(!render_form(&ctx, &mut app, vec![event]).contains("DummySecret"));
         let text = render_form(&ctx, &mut app, vec![]);
         assert!(text.contains("123") && !text.contains("DummySecret"));
-        assert_eq!(app.booru.login.api_key, "DummySecret");
+        assert_eq!(
+            app.booru.accounts[Site::Gelbooru as usize].login.api_key,
+            "DummySecret"
+        );
         assert!(
             !serde_json::to_string(&app.settings)
                 .unwrap()
@@ -2961,35 +3263,51 @@ mod ui_tests {
         );
         deliver(
             &mut app,
-            BooruResult::SignIn(Err(booru::CREDENTIAL_ERROR.into())),
+            BooruResult::SignIn(Site::Gelbooru, Err(booru::CREDENTIAL_ERROR.into())),
         );
-        assert!(!app.booru.signed_in && app.booru.login.api_key.is_empty());
+        assert!(
+            !app.booru.accounts[Site::Gelbooru as usize].signed_in
+                && app.booru.accounts[Site::Gelbooru as usize]
+                    .login
+                    .api_key
+                    .is_empty()
+        );
         assert!(render_form(&ctx, &mut app, vec![]).contains("Gelbooru denied access"));
-        app.booru.login.api_key = "DummySecret".into();
-        deliver(&mut app, BooruResult::SignIn(Ok(())));
+        app.booru.accounts[Site::Gelbooru as usize].login.api_key = "DummySecret".into();
+        deliver(&mut app, BooruResult::SignIn(Site::Gelbooru, Ok(())));
         assert!(render_form(&ctx, &mut app, vec![]).contains("Sign out"));
+        let query = app.booru.search_query();
         deliver(
             &mut app,
-            BooruResult::Search(Site::Gelbooru, Err(booru::CREDENTIAL_ERROR.into())),
+            BooruResult::Search(query, Err(booru::CREDENTIAL_ERROR.into())),
         );
-        assert!(!app.booru.signed_in && app.booru.login.api_key.is_empty());
+        assert!(
+            !app.booru.accounts[Site::Gelbooru as usize].signed_in
+                && app.booru.accounts[Site::Gelbooru as usize]
+                    .login
+                    .api_key
+                    .is_empty()
+        );
     }
 
     #[test]
     fn blank_guest_key_is_never_submitted() {
         let ctx = Context::default();
         let mut app = App::with_settings(Settings::default());
-        app.booru.show_login = true;
+        app.booru.accounts[Site::Gelbooru as usize].show_login = true;
         let text = render_form(&ctx, &mut app, vec![]);
         assert!(text.contains("Search page"));
-        ctx.memory_mut(|m| m.request_focus(Id::new("gelbooru_key")));
+        ctx.memory_mut(|m| m.request_focus(Id::new(("booru_key", Site::Gelbooru as usize))));
         let event = eframe::egui::Event::Paste("&api_key=&user_id=9455".into());
         render_form(&ctx, &mut app, vec![event]);
         let text = render_form(&ctx, &mut app, vec![]);
         assert!(text.contains("API key is blank"), "{text}");
         assert!(
-            !app.booru.login.complete()
-                && app.booru.login.api_key.is_empty()
+            !app.booru.accounts[Site::Gelbooru as usize].login.complete()
+                && app.booru.accounts[Site::Gelbooru as usize]
+                    .login
+                    .api_key
+                    .is_empty()
                 && app.booru.job.is_none()
         );
     }
@@ -2998,6 +3316,7 @@ mod ui_tests {
     fn downloaded_gif_reaches_the_player_without_links() {
         let ctx = Context::default();
         let mut app = App::with_settings(Settings::default());
+        app.page = Page::Booru;
         let folder = tempfile::tempdir().unwrap();
         assert!(app.booru.start_watch(&ctx, folder.path().to_owned(), true));
         let temp = folder.path().join("gelbooru_42.gif.crdownload");
@@ -3018,9 +3337,14 @@ mod ui_tests {
         }
         fs::rename(temp, &file).unwrap();
         let deadline = Instant::now() + Duration::from_secs(9);
-        while app.preview.texture.is_none() && Instant::now() < deadline {
+        while app.booru.results.is_empty() && Instant::now() < deadline {
             app.poll_downloads();
-            render_form(&ctx, &mut app, vec![]);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        click_booru(&ctx, &mut app, "Preview");
+        assert!(app.fullscreen);
+        while app.preview.texture.is_none() && Instant::now() < deadline {
+            let _ = ctx.run(Default::default(), |ctx| app.fullscreen_player(ctx));
             std::thread::sleep(Duration::from_millis(40));
         }
         assert_eq!(app.booru.results, [file.to_str().unwrap()]);
@@ -3030,15 +3354,15 @@ mod ui_tests {
         assert!(file.exists());
     }
     #[test]
-    fn new_browser_download_joins_current_session_once() {
+    fn new_browser_download_waits_for_the_next_session() {
         let mut app = App::with_settings(Settings::default());
         app.booru.source = PictureSource::Booru;
         app.add_downloads(vec!["gelbooru_12.gif".into()]);
-        app.start();
+        start_test_session(&mut app);
         app.add_downloads(vec!["gelbooru_12.gif".into(), "gelbooru_13.webm".into()]);
         assert_eq!(
             app.game.as_ref().unwrap().deck,
-            ["gelbooru_12.gif", "gelbooru_13.webm"]
+            ["gelbooru_12.gif"]
         );
         assert_eq!(app.booru.results.len(), 2);
         assert!(app.settings.photos.images.is_empty());
@@ -3057,6 +3381,7 @@ mod ui_tests {
     fn check_guest_result(animated: bool) {
         let ctx = Context::default();
         let mut app = App::with_settings(Settings::default());
+        app.page = Page::Booru;
         let f = &mut app.booru.filters[Site::Gelbooru as usize];
         f.tags = if animated {
             "landscape rating:general"
@@ -3074,18 +3399,26 @@ mod ui_tests {
             if app.booru.job.is_none() {
                 assert!(!app.booru.results.is_empty(), "{}", app.booru.status);
             }
-            render_form(&ctx, &mut app, vec![]);
+            if !app.booru.results.is_empty() {
+                let _ = ctx.run(Default::default(), |ctx| app.fullscreen_player(ctx));
+            }
             assert!(app.preview.error.is_none(), "{:?}", app.preview.error);
             std::thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(app.preview.movie.is_some(), animated);
         assert!(app.preview.texture.is_some());
-        assert!(app.booru.login.api_key.is_empty() && !app.booru.signed_in);
+        assert!(
+            app.booru.accounts[Site::Gelbooru as usize]
+                .login
+                .api_key
+                .is_empty()
+                && !app.booru.accounts[Site::Gelbooru as usize].signed_in
+        );
         assert!(app.booru.watch.is_none() && app.booru.links.is_empty());
         app.booru.source = PictureSource::Booru;
         app.settings.options.mode = Mode::Slideshow;
         app.settings.options.shuffle = false;
-        app.start();
+        start_test_session(&mut app);
         assert_eq!(
             app.game.as_ref().unwrap().image(),
             Some(app.booru.results[0].as_str())
@@ -3125,17 +3458,27 @@ mod ui_tests {
         let mut app = App::with_settings(Settings::default());
         let picture = "https://img3.gelbooru.com/images/sample.jpg";
         app.settings.photos.images.insert("local.jpg".into());
+        let query = app.booru.search_query();
         deliver(
             &mut app,
-            BooruResult::Search(Site::Gelbooru, Ok(vec![picture.into()])),
+            BooruResult::Search(
+                query,
+                Ok(booru::SearchPage {
+                    posts: vec![booru::Post {
+                        key: picture.into(),
+                        thumbnail: None,
+                    }],
+                    has_more: false,
+                }),
+            ),
         );
         for mode in [Mode::Edge, Mode::Endurance, Mode::Slideshow] {
             app.settings.options.mode = mode;
             app.booru.source = PictureSource::Booru;
-            app.start();
+            start_test_session(&mut app);
             assert_eq!(app.game.as_ref().unwrap().image(), Some(picture));
             app.booru.source = PictureSource::Both;
-            app.start();
+            start_test_session(&mut app);
             let deck = &app.game.as_ref().unwrap().deck;
             assert!(deck.contains(&"local.jpg".into()) && deck.contains(&picture.into()));
             assert!(app.client.is_none() && app.session_keys.is_empty());
@@ -3173,7 +3516,7 @@ mod ui_tests {
             "Media sync",
             "Pawscript",
             "Choose scripts",
-            "Intiface settings",
+            "Device settings",
             "Start session",
         ] {
             assert!(text.contains(label), "{text}");
@@ -3188,7 +3531,7 @@ mod ui_tests {
         .unwrap();
         let key = photo.to_str().unwrap();
         app.settings.photos.images.insert(key.to_owned());
-        app.start();
+        start_test_session(&mut app);
         app.update_game(&ctx);
         assert_eq!(app.game.as_ref().unwrap().phase_time, 0.);
         assert!(app.motion.level.is_none());
@@ -3243,7 +3586,7 @@ mod ui_tests {
         let mut app = App::with_settings(Settings::default());
         app.settings.options.mode = Mode::Slideshow;
         app.settings.photos.images.insert(path.clone());
-        app.start();
+        start_test_session(&mut app);
         let deadline = Instant::now() + Duration::from_secs(8);
         while app
             .preview
@@ -3275,11 +3618,96 @@ mod ui_tests {
         assert_eq!(view.results, ["a", "b", "c"]);
         assert_eq!(view.index, 2);
     }
+
+    #[test]
+    fn booru_selection_saves_across_pages_and_stays_in_gallery() {
+        let ctx = Context::default();
+        let mut app = App::with_settings(Settings::default());
+        app.page = Page::Booru;
+        app.booru.site = Site::Yandere;
+        app.booru.filters[Site::Yandere as usize].tags = "landscape".into();
+        let page = |keys: &[&str], has_more| booru::SearchPage {
+            posts: keys
+                .iter()
+                .map(|key| booru::Post {
+                    key: (*key).into(),
+                    thumbnail: None,
+                })
+                .collect(),
+            has_more,
+        };
+        let first = app.booru.search_query();
+        deliver(
+            &mut app,
+            BooruResult::Search(first, Ok(page(&["1.mp4", "2.mp4"], true))),
+        );
+        click_booru(&ctx, &mut app, "Select");
+        assert!(app.booru.selected.contains("1.mp4"));
+        let second = app.booru.next_query.clone().unwrap();
+        assert_eq!((second.page, second.tags.as_str()), (2, "landscape"));
+        deliver(
+            &mut app,
+            BooruResult::Search(second, Ok(page(&["3.mp4"], false))),
+        );
+        app.booru.selected.insert("3.mp4".into());
+        click_booru(&ctx, &mut app, "Save for session");
+        assert!(app.page == Page::Booru);
+        assert_eq!(app.session_pictures(), ["1.mp4", "3.mp4"]);
+        click_booru(&ctx, &mut app, "Clear results");
+        assert!(app.booru.results.is_empty());
+        assert_eq!(app.session_pictures(), ["1.mp4", "3.mp4"]);
+    }
+
+    #[test]
+    fn session_prepares_the_whole_deck_and_holds_the_frame_during_a_switch() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("00-first.png");
+        image::RgbaImage::new(20, 16).save(&photo).unwrap();
+        let clip = media::tests::fixture(dir.path(), "mp4");
+        let mut app = App::with_settings(Settings::default());
+        app.settings.options.mode = Mode::Slideshow;
+        app.settings.options.shuffle = false;
+        app.settings.photos.images.insert(photo.to_str().unwrap().into());
+        app.settings.photos.images.insert(clip);
+        app.start(&ctx);
+        assert!(app.game.is_none());
+        assert_eq!(app.preparation.as_ref().unwrap().total, 2);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while app.preparation.is_some() && Instant::now() < deadline {
+            app.poll_preparation(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.game.is_some(), "{}", app.notice);
+        let first = app.preview.texture.as_ref().unwrap().id();
+        app.game.as_mut().unwrap().skip(false);
+        app.update_session_preview(&ctx);
+        assert!(app.waiting_for_media);
+        assert_eq!(app.session_frame.as_ref().unwrap().id(), first);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.waiting_for_media && Instant::now() < deadline {
+            app.update_session_preview(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.waiting_for_media && app.preview.movie.is_some());
+        assert_ne!(app.preview.texture.as_ref().unwrap().id(), first);
+
+        app.end_session();
+        app.settings.photos.images.insert(dir.path().join("missing.png").to_str().unwrap().into());
+        app.start(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while app.preparation.is_some() && Instant::now() < deadline {
+            app.poll_preparation(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.game.is_none());
+        assert!(app.notice.contains("Could not prepare item 3 of 3"), "{}", app.notice);
+    }
     #[test]
     fn edge_rest_keeps_the_toy_running() {
         let mut app = App::with_settings(Settings::default());
         app.settings.photos.images.insert("/a.png".into());
-        app.start();
+        start_test_session(&mut app);
         app.set_devices(vec![connected(4)]);
         app.session_keys.insert(app.devices[0].key.clone());
         app.update_game(&Context::default());
@@ -3308,7 +3736,7 @@ mod ui_tests {
             let path = media::tests::fixture(dir.path(), ext);
             app.settings.photos.images.insert(path.clone());
             app.set_devices(vec![connected(1)]);
-            app.start();
+            start_test_session(&mut app);
             let mut advanced = false;
             let mut looped = false;
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -3441,7 +3869,7 @@ mod ui_tests {
         click(&mut app, "Disabled");
         assert_eq!(app.enabled_devices().count(), 1);
         assert!(app.drive_requests().is_empty());
-        app.start();
+        start_test_session(&mut app);
         app.game.as_mut().unwrap().rate = 3.;
         assert!(
             matches!(app.drive_requests().as_slice(),[Drive(d,l,_)] if d.index==97 && l.vibration==46)
@@ -3454,7 +3882,7 @@ mod ui_tests {
         app.set_devices(vec![connected(99)]);
         assert!(app.drive_requests().is_empty());
         app.game = None;
-        app.start();
+        start_test_session(&mut app);
         app.game.as_mut().unwrap().rate = 2.;
         assert_eq!(app.drive_requests().len(), 1);
     }
@@ -3481,7 +3909,7 @@ mod ui_tests {
         let ctx = Context::default();
         let mut app = App::with_settings(Settings::default());
         app.set_devices(vec![connected(42)]);
-        app.start();
+        start_test_session(&mut app);
         let frame = |app: &mut App, key: Option<Key>| {
             let events = key
                 .into_iter()

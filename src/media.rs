@@ -326,6 +326,19 @@ impl Drop for Movie {
         stop(&self.children, true);
     }
 }
+
+pub fn validate(ctx: &Context, key: String, format: &'static str, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    let movie = Movie::new(ctx.clone(), key, format, None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !cancelled() && Instant::now() < deadline {
+        match movie.frames.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result.map(|_| ()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Err("Could not decode the first video frame.".into())
+}
 impl Movie {
     pub fn clock(&self) -> Option<(u64, f32)> {
         let (shown, at, energy) = self.presented?;
@@ -612,13 +625,13 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "live e621 media"]
     fn live_motion() {
-        use crate::booru::{self, GelbooruLogin, Site};
+        use crate::booru::{self, ApiLogin, Site};
         for tag in ["landscape type:webm", "landscape type:gif"] {
             let results = booru::search(
                 Site::E621,
                 &format!("{tag} rating:s"),
                 5,
-                &GelbooruLogin::default(),
+                &ApiLogin::default(),
             )
             .unwrap();
             let path = results

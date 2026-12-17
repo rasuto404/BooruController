@@ -1,4 +1,6 @@
-// Local Buttplug v3 client. Network I/O and linear timing never block rendering.
+// Buttplug v3 client. I/O and linear timing run on a dedicated worker.
+mod bluetooth;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::{
@@ -471,17 +473,24 @@ enum Request {
     Refresh,
     Quit,
 }
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum ConnectionMode {
+    #[default]
+    IntifaceCentral,
+    DirectBluetooth,
+}
+
 pub struct Client {
     tx: Sender<Request>,
     pub events: Receiver<Event>,
     join: Option<thread::JoinHandle<()>>,
 }
 impl Client {
-    pub fn connect(url: String) -> Self {
+    pub fn connect(mode: ConnectionMode, url: String) -> Self {
         let (tx, rx) = mpsc::channel();
         let (out, events) = mpsc::channel();
         let join = thread::spawn(move || {
-            let why = run(url, rx, &out)
+            let why = run(mode, url, rx, &out)
                 .err()
                 .unwrap_or_else(|| "Disconnected".into());
             let _ = out.send(Event::Lost(why));
@@ -510,8 +519,12 @@ impl Drop for Client {
         }
     }
 }
+enum Transport {
+    Intiface(Box<WebSocket<TcpStream>>),
+    Bluetooth(Box<bluetooth::Bluetooth>),
+}
 struct Wire {
-    ws: WebSocket<TcpStream>,
+    transport: Transport,
     id: u32,
 }
 impl Wire {
@@ -519,9 +532,28 @@ impl Wire {
         self.id += 1;
         let payload = msg.as_object_mut().unwrap().values_mut().next().unwrap();
         payload["Id"] = self.id.into();
-        self.ws
-            .send(Message::text(json!([msg]).to_string()))
-            .map_err(|e| e.to_string())
+        let batch = json!([msg]).to_string();
+        match &mut self.transport {
+            Transport::Intiface(ws) => ws.send(Message::text(batch)).map_err(|e| e.to_string()),
+            Transport::Bluetooth(bluetooth) => bluetooth.send(batch),
+        }
+    }
+    fn read(&mut self) -> Result<Option<String>, String> {
+        match &mut self.transport {
+            Transport::Intiface(ws) => match ws.read() {
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    Ok(None)
+                }
+                Err(_) | Ok(Message::Close(_)) => {
+                    Err("Connection closed. Check Intiface and other clients.".into())
+                }
+                Ok(Message::Text(t)) => Ok(Some(t.to_string())),
+                _ => Ok(None),
+            },
+            Transport::Bluetooth(bluetooth) => bluetooth.read(),
+        }
     }
     fn stop(&mut self, id: u64) -> Result<(), String> {
         self.send(json!({"StopDeviceCmd":{"DeviceIndex":id}}))
@@ -547,8 +579,8 @@ fn address(url: &str) -> Result<SocketAddr, String> {
     }
     Ok(socket)
 }
-fn run(url: String, rx: Receiver<Request>, out: &Sender<Event>) -> Result<(), String> {
-    let tcp = TcpStream::connect_timeout(&address(&url)?, Duration::from_secs(2))
+fn connect_intiface(url: &str) -> Result<WebSocket<TcpStream>, String> {
+    let tcp = TcpStream::connect_timeout(&address(url)?, Duration::from_secs(2))
         .map_err(|_| "Could not reach Intiface. Start the server and check the address.")?;
     tcp.set_read_timeout(Some(Duration::from_secs(3)))
         .map_err(|e| e.to_string())?;
@@ -559,7 +591,21 @@ fn run(url: String, rx: Receiver<Request>, out: &Sender<Event>) -> Result<(), St
     ws.get_ref()
         .set_read_timeout(Some(Duration::from_millis(18)))
         .map_err(|e| e.to_string())?;
-    let mut wire = Wire { ws, id: 0 };
+    Ok(ws)
+}
+fn run(
+    mode: ConnectionMode,
+    url: String,
+    rx: Receiver<Request>,
+    out: &Sender<Event>,
+) -> Result<(), String> {
+    let transport = match mode {
+        ConnectionMode::IntifaceCentral => Transport::Intiface(Box::new(connect_intiface(&url)?)),
+        ConnectionMode::DirectBluetooth => {
+            Transport::Bluetooth(Box::new(bluetooth::Bluetooth::connect()?))
+        }
+    };
+    let mut wire = Wire { transport, id: 0 };
     let mut active = BTreeMap::<u64, Running>::new();
     let result = (|| -> Result<(), String> {
         wire.send(
@@ -604,7 +650,7 @@ fn run(url: String, rx: Receiver<Request>, out: &Sender<Event>) -> Result<(), St
                 }
             }
             let now = Instant::now();
-            // An old UI frame can outlive a removal and reuse of the same Intiface index.
+            // An old UI frame can outlive a removal and reuse of the same device index.
             desired.retain(|Drive(target, _, signal)| {
                 !matches!(signal,Signal::Preview(end) if now>=*end)
                     && devices.iter().any(|d| Arc::ptr_eq(d, target))
@@ -654,22 +700,17 @@ fn run(url: String, rx: Receiver<Request>, out: &Sender<Event>) -> Result<(), St
                 last_check = Instant::now()
             }
             if last_response.elapsed() > Duration::from_secs(8) {
-                return Err("Intiface timed out. Check for another connected client.".into());
+                return Err(match mode {
+                    ConnectionMode::IntifaceCentral => {
+                        "Intiface timed out. Check for another connected client."
+                    }
+                    ConnectionMode::DirectBluetooth => "The Bluetooth connection timed out.",
+                }
+                .into());
             }
-            let msg = match wire.ws.read() {
-                Err(tungstenite::Error::Io(e))
-                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
-                    continue;
-                }
-                Err(_) | Ok(Message::Close(_)) => {
-                    return Err("Connection closed. Check Intiface and other clients.".into());
-                }
-                Ok(Message::Text(t)) => t,
-                _ => continue,
-            };
+            let Some(msg) = wire.read()? else { continue };
             let batch: Vec<V> =
-                serde_json::from_str(&msg).map_err(|_| "Unexpected Intiface response.")?;
+                serde_json::from_str(&msg).map_err(|_| "Unexpected device server response.")?;
             last_response = Instant::now();
             for item in batch {
                 if let Some(info) = item.get("ServerInfo") {
@@ -718,7 +759,7 @@ fn run(url: String, rx: Receiver<Request>, out: &Sender<Event>) -> Result<(), St
                 } else if let Some(err) = item.get("Error") {
                     let text: String = err["ErrorMessage"]
                         .as_str()
-                        .unwrap_or("Intiface rejected a command.")
+                        .unwrap_or("The device server rejected a command.")
                         .chars()
                         .take(160)
                         .collect();
@@ -732,10 +773,17 @@ fn run(url: String, rx: Receiver<Request>, out: &Sender<Event>) -> Result<(), St
             }
         }
     })();
-    for id in active.into_keys() {
-        let _ = wire.stop(id);
+    match &mut wire.transport {
+        Transport::Intiface(_) => {
+            for id in active.into_keys() {
+                let _ = wire.stop(id);
+            }
+            if let Transport::Intiface(ws) = &mut wire.transport {
+                let _ = ws.close(None);
+            }
+        }
+        Transport::Bluetooth(bluetooth) => bluetooth.close(),
     }
-    let _ = wire.ws.close(None);
     result
 }
 #[cfg(test)]
@@ -856,7 +904,7 @@ mod tests {
             }
             false
         });
-        let client = Client::connect(url);
+        let client = Client::connect(ConnectionMode::IntifaceCentral, url);
         let Ok(Event::List(devices)) = client.events.recv_timeout(Duration::from_secs(3)) else {
             panic!("no list")
         };
@@ -894,7 +942,7 @@ mod tests {
                 ws.send(Message::text(json!([reply]).to_string())).unwrap();
             }
         });
-        let c = Client::connect(url);
+        let c = Client::connect(ConnectionMode::IntifaceCentral, url);
         let timeout = Duration::from_secs(3);
         let Ok(Event::List(devices)) = c.events.recv_timeout(timeout) else {
             panic!("no list")
@@ -1012,7 +1060,7 @@ mod tests {
                 }
             }
         });
-        let client = Client::connect(url);
+        let client = Client::connect(ConnectionMode::IntifaceCentral, url);
         let Ok(Event::List(devices)) = client.events.recv_timeout(timeout) else {
             panic!("no list")
         };

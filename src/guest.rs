@@ -1,6 +1,6 @@
 // An on-demand, single-page viewer. No browser cookies, credentials, hidden
 // tabs or speculative requests. Result entries are canonical public post links.
-use crate::booru::{self, Site};
+use crate::booru::{self, Post, SearchPage, Site};
 use dom_query::Document;
 use reqwest::{Url, blocking::RequestBuilder};
 use std::collections::BTreeSet;
@@ -40,7 +40,7 @@ pub fn is_post(value: &str) -> bool {
         !id.is_empty() && id.len() <= 18 && id.bytes().all(|b| b.is_ascii_digit())
     })
 }
-fn results(doc: &Document, opts: Options, limit: usize) -> Result<Vec<String>, String> {
+fn results(doc: &Document, opts: Options, limit: usize) -> Result<SearchPage, String> {
     let mut posts = Vec::new();
     let mut seen = BTreeSet::new();
     let links = doc.select("article.thumbnail-preview a[id^=p]");
@@ -72,23 +72,34 @@ fn results(doc: &Document, opts: Options, limit: usize) -> Result<Vec<String>, S
             continue;
         }
         if seen.insert(url.clone()) {
-            posts.push(url);
+            let thumbnail = image
+                .attr("src")
+                .and_then(|src| booru::media_url(&src, Site::Gelbooru))
+                .map(Into::into);
+            posts.push(Post {
+                key: url,
+                thumbnail,
+            });
         }
         if posts.len() == limit.clamp(1, 42) {
             break;
         }
     }
-    Ok(posts)
+    let has_more = doc
+        .select("#paginator a[alt='next'], #paginator a[rel='next'], a[rel='next']")
+        .exists()
+        || links.length() >= 42;
+    Ok(SearchPage { posts, has_more })
 }
 pub fn page_url(tags: &str, page: usize) -> String {
-    let mut url = Url::parse(&booru::browser_search(tags)).unwrap();
+    let mut url = Url::parse(&booru::browser_search(Site::Gelbooru, tags)).unwrap();
     if page > 1 {
         url.query_pairs_mut()
             .append_pair("pid", &((page.min(10000) - 1) * 42).to_string());
     }
     url.into()
 }
-pub fn search(tags: &str, opts: Options, page: usize, limit: usize) -> Result<Vec<String>, String> {
+pub fn search(tags: &str, opts: Options, page: usize, limit: usize) -> Result<SearchPage, String> {
     let doc = document(&page_url(tags, page), opts.display_all)?;
     results(&doc, opts, limit)
 }
@@ -152,7 +163,12 @@ mod tests {
             opts.display_all = all;
             assert_eq!(url, page_url(tags, 2));
             assert_eq!(
-                results(&doc, opts, 42).unwrap(),
+                results(&doc, opts, 42)
+                    .unwrap()
+                    .posts
+                    .into_iter()
+                    .map(|post| post.key)
+                    .collect::<Vec<_>>(),
                 [format!("{POST}42"), format!("{POST}44")]
             );
             let request = preference(booru::client().unwrap().get(&url), all)
@@ -160,7 +176,7 @@ mod tests {
                 .unwrap();
             assert_eq!(request.headers().contains_key("cookie"), all);
         }
-        assert_eq!(results(&doc, opts, 42).unwrap().len(), 2);
+        assert_eq!(results(&doc, opts, 42).unwrap().posts.len(), 2);
         assert!(!is_post(&format!("{POST}42&api_key=test")));
     }
     #[test]

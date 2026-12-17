@@ -95,6 +95,10 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn shows(&self, path: Option<&str>) -> bool {
+        self.key.as_deref() == path
+    }
+
     pub fn clear_media(&mut self) {
         self.key = None;
         self.texture = None;
@@ -264,11 +268,30 @@ impl Preview {
     }
 }
 
-fn decode(path: &Path) -> image::ImageResult<ColorImage> {
+pub fn decode(path: &Path) -> image::ImageResult<ColorImage> {
     decode_reader(ImageReader::open(path)?)
 }
 
 fn decode_reader(reader: ImageReader<impl BufRead + Seek>) -> image::ImageResult<ColorImage> {
+    decode_sized(reader, [1800, 1600])
+}
+
+pub fn thumbnail(path: &str) -> Result<ColorImage, String> {
+    let size = [192, 144];
+    let result = if path.starts_with("https://") {
+        let bytes = crate::booru::picture_bytes(path, None)?;
+        decode_sized(ImageReader::new(Cursor::new(bytes)), size)
+    } else {
+        let reader = ImageReader::open(path).map_err(|err| err.to_string())?;
+        decode_sized(reader, size)
+    };
+    result.map_err(|err| err.to_string())
+}
+
+fn decode_sized(
+    reader: ImageReader<impl BufRead + Seek>,
+    [width, height]: [u32; 2],
+) -> image::ImageResult<ColorImage> {
     let mut reader = reader.with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(10_000);
@@ -276,8 +299,8 @@ fn decode_reader(reader: ImageReader<impl BufRead + Seek>) -> image::ImageResult
     limits.max_alloc = Some(180_000_000);
     reader.limits(limits);
     let image = reader.decode()?;
-    let pixels = if image.width() > 1800 || image.height() > 1600 {
-        image.thumbnail(1800, 1600).into_rgba8()
+    let pixels = if image.width() > width || image.height() > height {
+        image.thumbnail(width, height).into_rgba8()
     } else {
         image.into_rgba8()
     };

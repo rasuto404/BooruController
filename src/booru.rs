@@ -26,31 +26,55 @@ pub enum Site {
     #[default]
     Gelbooru,
     E621,
+    Rule34,
+    Yandere,
 }
 
 impl Site {
+    pub const ALL: [Self; 4] = [Self::Gelbooru, Self::E621, Self::Rule34, Self::Yandere];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Gelbooru => "Gelbooru",
             Self::E621 => "e621",
+            Self::Rule34 => "Rule34.xxx",
+            Self::Yandere => "Yande.re",
+        }
+    }
+
+    pub fn account_options(self) -> Option<&'static str> {
+        match self {
+            Self::Gelbooru => Some("https://gelbooru.com/index.php?page=account&s=options"),
+            Self::Rule34 => Some("https://rule34.xxx/index.php?page=account&s=options"),
+            _ => None,
         }
     }
 }
 
+pub struct Post {
+    pub key: String,
+    pub thumbnail: Option<String>,
+}
+
+pub struct SearchPage {
+    pub posts: Vec<Post>,
+    pub has_more: bool,
+}
+
 #[derive(Clone, Default)]
-pub struct GelbooruLogin {
+pub struct ApiLogin {
     pub user_id: String,
     pub api_key: String,
 }
 
-impl GelbooruLogin {
-    // Gelbooru shows a ready-to-copy query fragment in Account Options.
+impl ApiLogin {
+    // Account Options shows a ready-to-copy query fragment.
     pub fn parse_paste(&mut self) -> Option<&'static str> {
         let input = self.api_key.trim().trim_start_matches(['?', '&']);
         if !input.starts_with("api_key=") && !input.starts_with("user_id=") {
             return None;
         }
-        let mut parsed = GelbooruLogin::default();
+        let mut parsed = ApiLogin::default();
         for field in input.split('&') {
             match field.split_once('=') {
                 Some(("api_key", value)) => parsed.api_key = value.trim().into(),
@@ -61,9 +85,7 @@ impl GelbooruLogin {
         *self = parsed;
         if self.api_key.is_empty() {
             self.user_id.clear();
-            return Some(
-                "The API key is blank. A guest ID cannot sign in. Use Search page without an account.",
-            );
+            return Some("The API key is blank. Generate one in Account Options.");
         }
         if !self.complete() {
             return Some("The credentials line needs a numeric user ID and an API key.");
@@ -102,36 +124,38 @@ pub(crate) fn client() -> Result<&'static Client, String> {
         .map_err(Clone::clone)
 }
 
-fn request_url(
-    site: Site,
-    tags: &str,
-    limit: usize,
-    gelbooru: &GelbooruLogin,
-) -> Result<Url, String> {
+fn request_url(site: Site, tags: &str, limit: usize, login: &ApiLogin) -> Result<Url, String> {
     let url = match site {
-        Site::Gelbooru => {
-            if !gelbooru.complete()
-                && (!gelbooru.user_id.is_empty() || !gelbooru.api_key.is_empty())
+        Site::Gelbooru | Site::Rule34 => {
+            if !login.complete()
+                && (site == Site::Rule34 || !login.user_id.is_empty() || !login.api_key.is_empty())
             {
-                return Err(
-                    "Enter the numeric user ID and API key from Gelbooru Account Options.".into(),
-                );
+                return Err(format!(
+                    "Enter the numeric user ID and API key from {} Account Options.",
+                    site.label()
+                ));
             }
-            let mut url = Url::parse("https://gelbooru.com/index.php").unwrap();
+            let endpoint = if site == Site::Rule34 {
+                "https://api.rule34.xxx/index.php"
+            } else {
+                "https://gelbooru.com/index.php"
+            };
+            let mut url = Url::parse(endpoint).unwrap();
             url.query_pairs_mut().extend_pairs([
                 ("page", "dapi"),
                 ("s", "post"),
                 ("q", "index"),
                 ("json", "1"),
             ]);
-            if gelbooru.complete() {
+            if login.complete() {
                 url.query_pairs_mut()
-                    .append_pair("user_id", gelbooru.user_id.trim())
-                    .append_pair("api_key", gelbooru.api_key.trim());
+                    .append_pair("user_id", login.user_id.trim())
+                    .append_pair("api_key", login.api_key.trim());
             }
             url
         }
         Site::E621 => Url::parse("https://e621.net/posts.json").unwrap(),
+        Site::Yandere => Url::parse("https://yande.re/post.json").unwrap(),
     };
     let mut url = url;
     url.query_pairs_mut()
@@ -157,10 +181,13 @@ pub(crate) fn read(response: Response, limit: usize) -> Result<Vec<u8>, String> 
 
 pub const CREDENTIAL_ERROR: &str =
     "Gelbooru denied access. Check your API key and numeric user ID in Account Options.";
+pub const RULE34_CREDENTIAL_ERROR: &str =
+    "Rule34.xxx denied access. Check your API key and numeric user ID in Account Options.";
 
 fn response_error(site: Site, status: StatusCode) -> String {
     match status.as_u16() {
         401 | 403 if site == Site::Gelbooru => CREDENTIAL_ERROR.into(),
+        401 | 403 if site == Site::Rule34 => RULE34_CREDENTIAL_ERROR.into(),
         429 | 503 => format!(
             "{} is busy or rate-limiting requests. Try again in a moment.",
             site.label()
@@ -172,11 +199,20 @@ fn response_error(site: Site, status: StatusCode) -> String {
 fn request_posts(
     site: Site,
     tags: &str,
+    page: usize,
     limit: usize,
-    login: &GelbooruLogin,
+    login: &ApiLogin,
     display_all: bool,
 ) -> Result<Value, String> {
-    let url = request_url(site, tags, limit, login)?;
+    let mut url = request_url(site, tags, limit, login)?;
+    if page > 1 {
+        let (parameter, number) = match site {
+            Site::Gelbooru | Site::Rule34 => ("pid", page - 1),
+            Site::E621 | Site::Yandere => ("page", page),
+        };
+        url.query_pairs_mut()
+            .append_pair(parameter, &number.to_string());
+    }
     let response =
         crate::guest::preference(client()?.get(url), site == Site::Gelbooru && display_all)
             .header("Accept", "application/json")
@@ -191,10 +227,24 @@ fn request_posts(
         }
         return Err(response_error(site, response.status()));
     }
-    let bytes = read(response, SEARCH_LIMIT)?;
-    let data: Value = serde_json::from_slice(&bytes)
+    decode_posts(site, &read(response, SEARCH_LIMIT)?)
+}
+
+fn decode_posts(site: Site, bytes: &[u8]) -> Result<Value, String> {
+    // Rule34 can return an authentication error with a successful HTTP status.
+    let auth_error = |text: &str| {
+        let text = text.trim().trim_start_matches('"').to_ascii_lowercase();
+        text.starts_with("missing authentication") || text.starts_with("invalid authentication")
+    };
+    if site == Site::Rule34 && std::str::from_utf8(bytes).is_ok_and(auth_error) {
+        return Err(RULE34_CREDENTIAL_ERROR.into());
+    }
+    let data: Value = serde_json::from_slice(bytes)
         .map_err(|_| format!("{} returned an empty or unreadable response.", site.label()))?;
     if data["success"].as_bool() == Some(false) {
+        if site == Site::Rule34 && data["message"].as_str().is_some_and(auth_error) {
+            return Err(RULE34_CREDENTIAL_ERROR.into());
+        }
         return Err(format!(
             "{} rejected the request. Check your tags and account access.",
             site.label()
@@ -227,12 +277,12 @@ fn records(site: Site, json: &Value) -> Result<&[Value], String> {
     ))
 }
 
-pub fn sign_in(login: &GelbooruLogin) -> Result<(), String> {
+pub fn sign_in(site: Site, login: &ApiLogin) -> Result<(), String> {
     if !login.complete() {
-        return Err(CREDENTIAL_ERROR.into());
+        return Err(response_error(site, StatusCode::UNAUTHORIZED));
     }
-    let data = request_posts(Site::Gelbooru, "landscape", 1, login, false)?;
-    records(Site::Gelbooru, &data).map(|_| ())
+    let data = request_posts(site, "landscape", 1, 1, login, false)?;
+    records(site, &data).map(|_| ())
 }
 
 pub(crate) fn host_is(host: &str, root: &str) -> bool {
@@ -262,11 +312,25 @@ fn site_host(site: Site, host: &str) -> bool {
                     .strip_suffix(".e621.net")
                     .is_some_and(|label| numbered_host(label, "static"))
         }
+        Site::Rule34 => matches!(
+            host,
+            "rule34.xxx"
+                | "www.rule34.xxx"
+                | "api.rule34.xxx"
+                | "api-cdn.rule34.xxx"
+                | "api-cdn-mp4.rule34.xxx"
+                | "wimg.rule34.xxx"
+                | "us.rule34.xxx"
+        ),
+        Site::Yandere => matches!(
+            host,
+            "yande.re" | "www.yande.re" | "files.yande.re" | "yuno.yande.re"
+        ),
     }
 }
 
 pub(crate) fn allowed_host(host: &str) -> bool {
-    site_host(Site::Gelbooru, host) || site_host(Site::E621, host)
+    Site::ALL.iter().any(|&site| site_host(site, host))
 }
 
 pub(crate) fn media_url(value: &str, site: Site) -> Option<Url> {
@@ -290,14 +354,26 @@ pub(crate) fn media_url(value: &str, site: Site) -> Option<Url> {
     .then_some(url)
 }
 
-fn extract(site: Site, data: &Value, limit: usize) -> Result<Vec<String>, String> {
+fn extract_page(site: Site, data: &Value, limit: usize) -> Result<SearchPage, String> {
+    let records = records(site, data)?;
     let mut seen = BTreeSet::new();
-    let list = records(site, data)?
+    let posts = records
         .iter()
         .filter_map(|row| {
-            let get = |v: &Value| v.as_str().and_then(|s| media_url(s, site));
+            let get = |v: &Value| {
+                v.as_str().and_then(|s| {
+                    if site == Site::Rule34
+                        && (s.starts_with("api-cdn.rule34.xxx/")
+                            || s.starts_with("api-cdn-mp4.rule34.xxx/"))
+                    {
+                        media_url(&format!("https://{s}"), site)
+                    } else {
+                        media_url(s, site)
+                    }
+                })
+            };
             let original = match site {
-                Site::Gelbooru => get(&row["file_url"]),
+                Site::Gelbooru | Site::Yandere | Site::Rule34 => get(&row["file_url"]),
                 Site::E621 => get(&row["files"]["original"]["url"])
                     .or_else(|| get(&row["file"]["url"]))
                     .or_else(|| get(&row["files"]["video"]["original"]["url"])),
@@ -318,29 +394,51 @@ fn extract(site: Site, data: &Value, limit: usize) -> Result<Vec<String>, String
                     .or_else(|| get(&video["samples"]["480p"]["url"]))
                     .or_else(|| get(&video["variants"]["mp4"]["url"]))
                     .or(original)
-            } else if site == Site::Gelbooru {
+            } else if site != Site::E621 {
                 get(&row["sample_url"]).or(original)
             } else {
                 get(&row["files"]["sample"]["webp"])
                     .or_else(|| get(&row["sample"]["url"]))
                     .or(original)
             };
-            chosen.map(Into::into)
+            let thumbnail = match site {
+                Site::E621 => get(&row["files"]["preview"]["webp"])
+                    .or_else(|| get(&row["files"]["preview"]["url"]))
+                    .or_else(|| get(&row["preview"]["url"])),
+                _ => get(&row["preview_url"]),
+            }
+            .map(Into::into);
+            chosen.map(|url| Post {
+                key: url.into(),
+                thumbnail,
+            })
         })
-        .filter(|url: &String| seen.insert(url.clone()))
+        .filter(|post| seen.insert(post.key.clone()))
         .take(limit)
         .collect();
-    Ok(list)
+    Ok(SearchPage {
+        posts,
+        has_more: records.len() >= limit,
+    })
 }
 
-pub fn browser_search(tags: &str) -> String {
-    let mut url = Url::parse("https://gelbooru.com/index.php?page=post&s=list").unwrap();
-    url.query_pairs_mut().append_pair("tags", tags.trim());
-    url.into()
+#[cfg(test)]
+fn extract(site: Site, data: &Value, limit: usize) -> Result<Vec<String>, String> {
+    Ok(extract_page(site, data, limit)?
+        .posts
+        .into_iter()
+        .map(|post| post.key)
+        .collect())
 }
 
-pub fn e621_browser_search(tags: &str) -> String {
-    let mut url = Url::parse("https://e621.net/posts").unwrap();
+pub fn browser_search(site: Site, tags: &str) -> String {
+    let base = match site {
+        Site::Gelbooru => "https://gelbooru.com/index.php?page=post&s=list",
+        Site::Rule34 => "https://rule34.xxx/index.php?page=post&s=list",
+        Site::E621 => "https://e621.net/posts",
+        Site::Yandere => "https://yande.re/post",
+    };
+    let mut url = Url::parse(base).unwrap();
     url.query_pairs_mut().append_pair("tags", tags.trim());
     url.into()
 }
@@ -365,25 +463,31 @@ pub fn search(
     site: Site,
     tags: &str,
     limit: usize,
-    login: &GelbooruLogin,
+    login: &ApiLogin,
 ) -> Result<Vec<String>, String> {
-    search_with_options(site, tags, limit, login, false)
+    extract(
+        site,
+        &request_posts(site, tags, 1, limit, login, false)?,
+        limit,
+    )
 }
 
 pub fn search_with_options(
     site: Site,
     tags: &str,
+    page: usize,
     limit: usize,
-    login: &GelbooruLogin,
+    login: &ApiLogin,
     display_all: bool,
-) -> Result<Vec<String>, String> {
-    let data = request_posts(site, tags, limit, login, display_all)?;
-    extract(site, &data, limit)
+) -> Result<SearchPage, String> {
+    let data = request_posts(site, tags, page, limit, login, display_all)?;
+    extract_page(site, &data, limit)
 }
 
 fn media_response(key: &str, post: Option<&str>) -> Result<Response, String> {
-    let url = media_url(key, Site::E621)
-        .or_else(|| media_url(key, Site::Gelbooru))
+    let url = Site::ALL
+        .iter()
+        .find_map(|&site| media_url(key, site))
         .ok_or("Unsupported media address.")?;
     let mut request = client()?.get(url);
     // Use the actual parent document only for resources selected from that
@@ -449,13 +553,11 @@ struct Cache {
     dir: Option<tempfile::TempDir>,
     files: BTreeMap<String, PathBuf>,
     posts: BTreeMap<String, String>,
-    generation: u64,
 }
 static CACHE: Mutex<Cache> = Mutex::new(Cache {
     dir: None,
     files: BTreeMap::new(),
     posts: BTreeMap::new(),
-    generation: 0,
 });
 
 pub fn cached(url: &str) -> Option<PathBuf> {
@@ -464,11 +566,6 @@ pub fn cached(url: &str) -> Option<PathBuf> {
 
 pub fn resolved(post: &str) -> Option<String> {
     CACHE.lock().unwrap().posts.get(post).cloned()
-}
-
-/// Ends the running prefetch and keeps what it already downloaded.
-pub fn stop_prefetch() {
-    CACHE.lock().unwrap().generation += 1;
 }
 
 /// Removes cache folders left behind by a crash or force quit.
@@ -485,58 +582,44 @@ pub fn remove_stale_cache() {
 
 pub fn clear_cache() {
     let mut cache = CACHE.lock().unwrap();
-    cache.generation += 1;
     cache.files.clear();
     cache.posts.clear();
     cache.dir = None;
 }
 
-/// Downloads every online item in order on a background thread, replacing any earlier prefetch.
-pub fn prefetch(keys: Vec<String>, guest: crate::guest::Options) {
-    let generation = {
-        let mut cache = CACHE.lock().unwrap();
-        cache.generation += 1;
-        cache.generation
-    };
-    std::thread::spawn(move || {
-        let mut total = 0;
-        for key in keys.iter().filter(|k| k.starts_with("https://")) {
-            if CACHE.lock().unwrap().generation != generation || total > PREFETCH_BUDGET {
-                return;
-            }
-            // A failed item still loads on demand when shown.
-            match fetch(key, guest, generation) {
-                Ok(size) => total += size,
-                Err(e) if e.contains("storage is full") => return,
-                Err(_) => {}
-            }
-        }
-    });
-}
-
-// Later items load on demand, so a long video list cannot fill the disk.
-const PREFETCH_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
-
-/// Returns the bytes added to the cache.
-fn fetch(key: &str, guest: crate::guest::Options, generation: u64) -> Result<u64, String> {
-    let live = || CACHE.lock().unwrap().generation == generation;
+/// Resolve guest posts and cache the complete file before session playback.
+pub fn preload_file(
+    key: &str,
+    guest: crate::guest::Options,
+    cancelled: impl Fn() -> bool,
+) -> Result<(String, PathBuf), String> {
+    if !key.starts_with("https://") {
+        return Ok((key.to_owned(), key.into()));
+    }
     let post = crate::guest::is_post(key).then_some(key);
     let url = match post {
         Some(post) => match resolved(post) {
             Some(url) => url,
             None => {
                 let url = crate::guest::resolve(post, guest)?;
-                CACHE.lock().unwrap().posts.insert(post.into(), url.clone());
+                let mut cache = CACHE.lock().unwrap();
+                if cancelled() {
+                    return Err("Preparation canceled.".into());
+                }
+                cache.posts.insert(post.into(), url.clone());
                 url
             }
         },
         None => key.to_owned(),
     };
-    if cached(&url).is_some() {
-        return Ok(0);
+    if let Some(file) = cached(&url) {
+        return Ok((url, file));
     }
     let dir = {
         let mut cache = CACHE.lock().unwrap();
+        if cancelled() {
+            return Err("Preparation canceled.".into());
+        }
         if cache.dir.is_none() {
             cache.dir = Some(
                 tempfile::Builder::new()
@@ -548,14 +631,15 @@ fn fetch(key: &str, guest: crate::guest::Options, generation: u64) -> Result<u64
         cache.dir.as_ref().unwrap().path().to_owned()
     };
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| "Cannot create a cache file.")?;
-    download_clip(&url, post, file.as_file_mut(), || !live())?;
-    let (file, path) = file.keep().map_err(|_| "Cannot keep the cache file.")?;
-    let size = file.metadata().map_or(0, |m| m.len());
+    download_clip(&url, post, file.as_file_mut(), &cancelled)?;
     let mut cache = CACHE.lock().unwrap();
-    if cache.generation == generation {
-        cache.files.insert(url, path);
+    if cancelled() {
+        return Err("Preparation canceled.".into());
     }
-    Ok(size)
+    let (file, path) = file.keep().map_err(|_| "Cannot keep the cache file.")?;
+    drop(file);
+    cache.files.insert(url.clone(), path.clone());
+    Ok((url, path))
 }
 
 #[cfg(test)]
@@ -564,8 +648,53 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn new_sources_route_credentials_and_accept_only_site_media() {
+        let login = ApiLogin {
+            user_id: "42".into(),
+            api_key: "example-key".into(),
+        };
+        let url = request_url(Site::Rule34, "animated", 24, &login).unwrap();
+        assert_eq!(url.host_str(), Some("api.rule34.xxx"));
+        assert_eq!(
+            url.query_pairs().find(|(k, _)| k == "api_key").unwrap().1,
+            "example-key"
+        );
+        assert!(request_url(Site::Rule34, "", 24, &ApiLogin::default()).is_err());
+        assert_eq!(
+            decode_posts(
+                Site::Rule34,
+                br#""Missing authentication. Go to api.rule34.xxx for more information.""#
+            )
+            .unwrap_err(),
+            RULE34_CREDENTIAL_ERROR
+        );
+        let url = request_url(Site::Yandere, "landscape", 24, &login).unwrap();
+        assert_eq!(
+            (url.host_str(), url.path()),
+            (Some("yande.re"), "/post.json")
+        );
+        assert!(
+            !url.query_pairs()
+                .any(|(k, _)| matches!(k.as_ref(), "api_key" | "user_id"))
+        );
+
+        let clip = "api-cdn-mp4.rule34.xxx/images/test.mp4";
+        let posts = json!([{"file_url":clip}, {"file_url":"https://api-cdn.rule34.xxx.example.org/clip.mp4"}]);
+        assert_eq!(
+            extract(Site::Rule34, &posts, 10).unwrap(),
+            [format!("https://{clip}")]
+        );
+        let sample = "https://files.yande.re/sample/test.jpg";
+        let posts =
+            json!([{"file_url":"https://files.yande.re/image/test.png", "sample_url":sample}]);
+        assert_eq!(extract(Site::Yandere, &posts, 10).unwrap(), [sample]);
+        assert!(direct_links(sample, Site::Yandere).is_ok());
+        assert!(direct_links(sample, Site::Rule34).is_err());
+    }
+
+    #[test]
     fn gelbooru_credentials_are_encoded_and_media_is_allowlisted() {
-        let login = GelbooruLogin {
+        let login = ApiLogin {
             user_id: "123".into(),
             api_key: "test+key&x".into(),
         };
@@ -576,7 +705,7 @@ mod tests {
                 .any(|(k, v)| k == "api_key" && v == "test+key&x")
         );
         assert!(
-            !request_url(Site::Gelbooru, "", 5, &GelbooruLogin::default())
+            !request_url(Site::Gelbooru, "", 5, &ApiLogin::default())
                 .unwrap()
                 .as_str()
                 .contains("api_key")
@@ -585,7 +714,7 @@ mod tests {
             response_error(Site::Gelbooru, StatusCode::UNAUTHORIZED),
             CREDENTIAL_ERROR
         );
-        let mut paste = GelbooruLogin {
+        let mut paste = ApiLogin {
             user_id: String::new(),
             api_key: "&api_key=sample&user_id=123".into(),
         };
@@ -632,11 +761,11 @@ mod tests {
     #[test]
     fn search_respects_only_explicit_rating_tags() {
         for tags in ["clouds -rain", "clouds rating:s", "clouds -rating:general"] {
-            let browser = Url::parse(&browser_search(tags)).unwrap();
+            let browser = Url::parse(&browser_search(Site::Gelbooru, tags)).unwrap();
             for url in [
                 browser,
-                request_url(Site::E621, tags, 5, &GelbooruLogin::default()).unwrap(),
-                request_url(Site::Gelbooru, tags, 5, &GelbooruLogin::default()).unwrap(),
+                request_url(Site::E621, tags, 5, &ApiLogin::default()).unwrap(),
+                request_url(Site::Gelbooru, tags, 5, &ApiLogin::default()).unwrap(),
             ] {
                 assert!(
                     url.query_pairs()
@@ -652,7 +781,7 @@ mod tests {
         assert!(extract(Site::E621, &current, 4).unwrap()[0].ends_with(".webp"));
         assert!(extract(Site::E621, &legacy, 4).unwrap()[0].ends_with(".png"));
         assert!(
-            !request_url(Site::E621, "", 8, &GelbooruLogin::default())
+            !request_url(Site::E621, "", 8, &ApiLogin::default())
                 .unwrap()
                 .as_str()
                 .contains("api_key")
@@ -662,13 +791,7 @@ mod tests {
     #[test]
     #[ignore = "uses the public e621 API and CDN"]
     fn live_e621_search_and_image() {
-        let list = search(
-            Site::E621,
-            "landscape rating:s",
-            3,
-            &GelbooruLogin::default(),
-        )
-        .unwrap();
+        let list = search(Site::E621, "landscape rating:s", 3, &ApiLogin::default()).unwrap();
         assert!(!list.is_empty());
         let bytes = picture_bytes(&list[0], None).unwrap();
         assert!(image::load_from_memory(&bytes).is_ok());
