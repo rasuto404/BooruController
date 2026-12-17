@@ -151,7 +151,7 @@ Select the items you want, then click **Save for session**. You can keep browsin
 - **Watch Downloads** imports new files with names like `gelbooru_1234.webm` from your Downloads folder.
 - **Watch dedicated folder…** imports all new supported media from a folder you choose.
 
-Watching skips files that were already there. Imported files have no rating check, and files in your own folders stay on disk. Watching ends when you click **Stop importing**, switch sites, search or sign in to Gelbooru successfully in the app, go over 1,000 items, or quit.
+Watching skips files that were already there. Imported files have no rating check, and files in your own folders stay on disk. Watching ends when you click **Stop importing**, go over 1,000 items, or quit.
 
 ### Playback
 
@@ -161,7 +161,7 @@ Videos play in full during sessions. The timer can't end a slide while its clip 
 
 **Background music** uses [Spotify Soloist](https://developer.spotify.com/personal/documentation/soloist). Open **Player** and choose **Install Spotify Soloist** to download the signed Apple Silicon build directly from Spotify. Use **Get a Spotify Soloist API key** to create a key with your Spotify Premium account. Paste it into the masked field and choose **Start Spotify Soloist**. In Spotify on the same network, select **Controller** in the device picker and play a track. Soloist keeps the key and pairing in its private local data directory for later starts. Use **Update Spotify Soloist** when Spotify releases a newer build. The Player page shows the current track, artist, elapsed time, and playback controls. BooruController can still pause and resume Spotify during sessions. The pacing tick and video volume have separate controls.
 
-Before a session begins, BooruController downloads every online file and checks that each still image or video can be decoded. If any item fails, the session stays in setup. During playback, adjacent items are prepared in advance, and the current frame stays visible until the next image or video is ready. Video data is streamed from local storage during playback. Each GIF or video can be up to 8 GiB, and cached downloads use temporary disk space until the app quits.
+Before a session begins, BooruController downloads every online file and checks that each video and downloaded picture can be decoded. Pictures from your Mac only get a quick check of their type and size, so a damaged one can end the session when it comes up. If any check fails, the session stays in setup and names the file. During playback, adjacent items are prepared in advance, and the current frame stays visible until the next image or video is ready. Video data is streamed from local storage during playback. Each GIF or video can be up to 8 GiB, and cached downloads use temporary disk space until the app quits.
 
 Videos and GIFs display at 30 fps within 1280 by 800 pixels. e621 videos use a smaller version when the site has one.
 

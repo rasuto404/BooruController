@@ -873,80 +873,59 @@ mod tests {
         let (v, _) = d.linear(l, 1., true).unwrap();
         assert!(v["LinearCmd"]["Vectors"][0]["Position"].as_f64().unwrap() < 0.56);
     }
-    #[test]
-    fn loopback() {
+    /// A mock Intiface server that lists `devices` and passes on every other command.
+    fn server(devices: V) -> (Client, Vec<Arc<Device>>, Receiver<V>, thread::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mock = thread::spawn(move || {
+        let (tx, rx) = mpsc::channel();
+        let join = thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
             let mut ws = tungstenite::accept(tcp).unwrap();
-            let mut output = false;
             while let Ok(Message::Text(raw)) = ws.read() {
                 let m: V = serde_json::from_str(&raw).unwrap();
                 let m = &m[0];
                 let reply = if m.get("RequestServerInfo").is_some() {
+                    assert_eq!(m["RequestServerInfo"]["ClientName"], "BooruController");
                     json!({"ServerInfo":{"MaxPingTime":0}})
                 } else if m.get("RequestDeviceList").is_some() {
-                    json!({"DeviceList":{"Devices":[{"DeviceIndex":5,"DeviceName":"Mock","DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Vibrate"}]}}]}})
-                } else if m.get("ScalarCmd").is_some() {
-                    assert_eq!(m["ScalarCmd"]["DeviceIndex"], 5);
-                    let x = m["ScalarCmd"]["Scalars"][0]["Scalar"].as_f64().unwrap();
-                    assert!((x - 0.15).abs() < 0.001);
-                    output = true;
-                    json!({"Ok":{"Id":3}})
-                } else if m.get("StopDeviceCmd").is_some() {
-                    return output;
+                    json!({"DeviceList":{"Devices":devices}})
                 } else {
-                    panic!("unexpected command")
+                    tx.send(m.clone()).unwrap();
+                    json!({"Ok":{"Id":1}})
                 };
-                ws.send(Message::text(json!([reply]).to_string())).unwrap();
+                if ws.send(Message::text(json!([reply]).to_string())).is_err() {
+                    break;
+                }
             }
-            false
         });
         let client = Client::connect(ConnectionMode::IntifaceCentral, url);
         let Ok(Event::List(devices)) = client.events.recv_timeout(Duration::from_secs(3)) else {
             panic!("no list")
         };
+        (client, devices, rx, join)
+    }
+    #[test]
+    fn output_stops_after_the_app_freezes() {
+        let (client, devices, rx, _server) = server(json!([{"DeviceIndex":5,"DeviceName":"Mock","DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Vibrate"}]}}]));
         assert_eq!(devices.len(), 1);
         client.drive(vec![Drive(
             devices[0].clone(),
             Limits::default(),
             Signal::Steady(0.5),
         )]);
-        assert!(mock.join().unwrap());
+        let sent = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(sent["ScalarCmd"]["DeviceIndex"], 5);
+        let x = sent["ScalarCmd"]["Scalars"][0]["Scalar"].as_f64().unwrap();
+        assert!((x - 0.15).abs() < 0.001);
+        // No further frames arrive, so the worker stops the toy after 30 seconds.
+        let stop = rx.recv_timeout(Duration::from_secs(35)).unwrap();
+        assert!(stop.get("StopDeviceCmd").is_some());
     }
     #[test]
     fn sampled_output_uses_limits_and_stops_between_slides() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (tx, rx) = mpsc::channel();
-        let server = thread::spawn(move || {
-            let (tcp, _) = listener.accept().unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let mut ws = tungstenite::accept(tcp).unwrap();
-            while let Ok(Message::Text(raw)) = ws.read() {
-                let m: V = serde_json::from_str(&raw).unwrap();
-                let m = &m[0];
-                let reply = if m.get("RequestServerInfo").is_some() {
-                    json!({"ServerInfo":{"MaxPingTime":0}})
-                } else if m.get("RequestDeviceList").is_some() {
-                    json!({"DeviceList":{"Devices":[{"DeviceIndex":2,"DeviceName":"Sim","DeviceMessages":{"LinearCmd":[{}],"ScalarCmd":[{"ActuatorType":"Vibrate"}]}}]}})
-                } else {
-                    tx.send(m.clone()).unwrap();
-                    if m.get("StopDeviceCmd").is_some() {
-                        return;
-                    }
-                    json!({"Ok":{"Id":1}})
-                };
-                ws.send(Message::text(json!([reply]).to_string())).unwrap();
-            }
-        });
-        let c = Client::connect(ConnectionMode::IntifaceCentral, url);
+        let (c, devices, rx, server) = server(json!([{"DeviceIndex":2,"DeviceName":"Sim","DeviceMessages":{"LinearCmd":[{}],"ScalarCmd":[{"ActuatorType":"Vibrate"}]}}]));
         let timeout = Duration::from_secs(3);
-        let Ok(Event::List(devices)) = c.events.recv_timeout(timeout) else {
-            panic!("no list")
-        };
         let l = Limits {
             length: 50,
             max: 1.,
@@ -978,6 +957,7 @@ mod tests {
         assert!(rx.try_iter().all(|m| m.get("ScalarCmd").is_none()));
         c.drive(vec![]);
         while recv().get("StopDeviceCmd").is_none() {}
+        drop(c);
         server.join().unwrap();
     }
     #[test]
@@ -1032,38 +1012,11 @@ mod tests {
 
     #[test]
     fn concurrent_outputs_and_worker_deadline() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (tx, rx) = mpsc::channel();
         let timeout = Duration::from_secs(3);
-        let server = thread::spawn(move || {
-            let (tcp, _) = listener.accept().unwrap();
-            tcp.set_read_timeout(Some(timeout)).unwrap();
-            let mut ws = tungstenite::accept(tcp).unwrap();
-            while let Ok(Message::Text(raw)) = ws.read() {
-                let m: V = serde_json::from_str(&raw).unwrap();
-                let m = &m[0];
-                let reply = if m.get("RequestServerInfo").is_some() {
-                    assert_eq!(m["RequestServerInfo"]["ClientName"], "BooruController");
-                    json!({"ServerInfo":{"MaxPingTime":0}})
-                } else if m.get("RequestDeviceList").is_some() {
-                    json!({"DeviceList":{"Devices":[
-                        {"DeviceIndex":1,"DeviceName":"First","DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Vibrate"}]}},
-                        {"DeviceIndex":9,"DeviceName":"Second","DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Oscillate"}]}}
-                    ]}})
-                } else {
-                    tx.send(m.clone()).unwrap();
-                    json!({"Ok":{"Id":1}})
-                };
-                if ws.send(Message::text(json!([reply]).to_string())).is_err() {
-                    break;
-                }
-            }
-        });
-        let client = Client::connect(ConnectionMode::IntifaceCentral, url);
-        let Ok(Event::List(devices)) = client.events.recv_timeout(timeout) else {
-            panic!("no list")
-        };
+        let (client, devices, rx, server) = server(json!([
+            {"DeviceIndex":1,"DeviceName":"First","DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Vibrate"}]}},
+            {"DeviceIndex":9,"DeviceName":"Second","DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Oscillate"}]}}
+        ]));
         let recv = || rx.recv_timeout(timeout).unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
         let limits = Limits::default();

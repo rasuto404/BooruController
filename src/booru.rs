@@ -1,12 +1,13 @@
 use reqwest::{
     StatusCode, Url,
-    blocking::{Client, Response},
+    blocking::{Client, RequestBuilder, Response},
+    header::REFERER,
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::Duration,
 };
@@ -125,7 +126,7 @@ pub(crate) fn client() -> Result<&'static Client, String> {
 }
 
 fn request_url(site: Site, tags: &str, limit: usize, login: &ApiLogin) -> Result<Url, String> {
-    let url = match site {
+    let mut url = match site {
         Site::Gelbooru | Site::Rule34 => {
             if !login.complete()
                 && (site == Site::Rule34 || !login.user_id.is_empty() || !login.api_key.is_empty())
@@ -157,7 +158,6 @@ fn request_url(site: Site, tags: &str, limit: usize, login: &ApiLogin) -> Result
         Site::E621 => Url::parse("https://e621.net/posts.json").unwrap(),
         Site::Yandere => Url::parse("https://yande.re/post.json").unwrap(),
     };
-    let mut url = url;
     url.query_pairs_mut()
         .append_pair("tags", tags.trim())
         .append_pair("limit", &limit.clamp(1, 100).to_string());
@@ -333,6 +333,13 @@ pub(crate) fn allowed_host(host: &str) -> bool {
     Site::ALL.iter().any(|&site| site_host(site, host))
 }
 
+pub(crate) fn plain_https(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 pub(crate) fn media_url(value: &str, site: Site) -> Option<Url> {
     let url = if value.starts_with("//") {
         Url::parse(&format!("https:{value}"))
@@ -343,10 +350,7 @@ pub(crate) fn media_url(value: &str, site: Site) -> Option<Url> {
     let host = url.host_str()?;
     let extension = url.path().rsplit_once('.')?.1.to_ascii_lowercase();
 
-    (url.scheme() == "https"
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
+    (plain_https(&url)
         && url.query().is_none()
         && url.fragment().is_none()
         && crate::library::EXTENSIONS.contains(&extension.as_str())
@@ -484,20 +488,23 @@ pub fn search_with_options(
     extract_page(site, &data, limit)
 }
 
-fn media_response(key: &str, post: Option<&str>) -> Result<Response, String> {
+fn media_request(key: &str, post: Option<&str>) -> Result<RequestBuilder, String> {
     let url = Site::ALL
         .iter()
         .find_map(|&site| media_url(key, site))
         .ok_or("Unsupported media address.")?;
-    let mut request = client()?.get(url);
-    // Use the actual parent document only for resources selected from that
-    // page. Never include login URLs, browser cookies or search terms.
-    if let Some(parent) = post.filter(|p| crate::guest::is_post(p))
-        && media_url(key, Site::Gelbooru).is_some()
-    {
-        request = request.header(reqwest::header::REFERER, parent);
+    let request = client()?.get(url);
+    if media_url(key, Site::Gelbooru).is_none() {
+        return Ok(request);
     }
-    let response = request
+    // Gelbooru refuses media without a referring page. Send the parent post or the
+    // site root, never login URLs, browser cookies or search terms.
+    let parent = post.filter(|p| crate::guest::is_post(p));
+    Ok(request.header(REFERER, parent.unwrap_or("https://gelbooru.com/")))
+}
+
+fn media_response(key: &str, post: Option<&str>) -> Result<Response, String> {
+    let response = media_request(key, post)?
         .timeout(Duration::from_secs(90))
         .send()
         .map_err(|_| "Could not reach the media server.".to_owned())?;
@@ -568,13 +575,18 @@ pub fn resolved(post: &str) -> Option<String> {
     CACHE.lock().unwrap().posts.get(post).cloned()
 }
 
-/// Removes cache folders left behind by a crash or force quit.
-pub fn remove_stale_cache() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+/// Removes media and private browser folders left behind by a crash or force quit.
+pub fn remove_stale_folders(temp: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with("booru-cache-") {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if ["booru-cache-", "booru-profile-", "booru-downloads-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -756,6 +768,41 @@ mod tests {
         ] {
             assert!(direct_links(bad, Site::Gelbooru).is_err());
         }
+    }
+
+    #[test]
+    fn gelbooru_media_always_names_a_referring_page() {
+        let referer = |key: &str, post: Option<&str>| {
+            let request = media_request(key, post).unwrap().build().unwrap();
+            request
+                .headers()
+                .get(REFERER)
+                .map(|value| value.to_str().unwrap().to_owned())
+        };
+        let gelbooru = "https://img3.gelbooru.com/thumbnails/a.jpg";
+        let post = "https://gelbooru.com/index.php?page=post&s=view&id=42";
+        assert_eq!(referer(gelbooru, Some(post)).as_deref(), Some(post));
+        for other in [None, Some("https://gelbooru.com/index.php?api_key=x")] {
+            assert_eq!(
+                referer(gelbooru, other).as_deref(),
+                Some("https://gelbooru.com/")
+            );
+        }
+        assert_eq!(referer("https://static1.e621.net/a.jpg", None), None);
+    }
+
+    #[test]
+    fn folders_left_by_a_crash_are_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["booru-cache-1", "booru-profile-1", "booru-downloads-1", "other"] {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        remove_stale_folders(temp.path());
+        let left: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["other"]);
     }
 
     #[test]

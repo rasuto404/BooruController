@@ -34,11 +34,7 @@ impl Browser {
         let url = reqwest::Url::parse(url)
             .ok()
             .filter(|url| {
-                url.scheme() == "https"
-                    && url.port().is_none()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.host_str().is_some_and(booru::allowed_host)
+                booru::plain_https(url) && url.host_str().is_some_and(booru::allowed_host)
             })
             .ok_or("Private browser accepts approved Booru HTTPS addresses only.")?;
         let home_apps =

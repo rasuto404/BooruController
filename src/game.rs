@@ -205,6 +205,11 @@ impl Game {
             (self.rate / 5.).clamp(0., 1.)
         }
     }
+    /// Whether the pace indicator is lit, or None while there is no pace to show.
+    pub fn beat(&self) -> Option<bool> {
+        let quiet = self.paused || (self.phase == Finish && self.opts.quiet_end);
+        (self.rate > 0. && !quiet).then(|| (self.phase_time * self.rate).fract() < 0.23)
+    }
     fn enter(&mut self, p: Phase) {
         let mut rng = rand::thread_rng();
         self.phase = p;
@@ -354,7 +359,7 @@ mod tests {
     #[test]
     fn normal() {
         let mut g = game(Mode::Edge);
-        assert!(g.power() > 0.);
+        assert!(g.power() > 0. && g.beat() == Some(true));
         g.advance();
         assert_eq!(g.phase, Rest);
         assert_eq!(g.power(), 0.);
@@ -432,7 +437,7 @@ mod tests {
     fn sleep() {
         let mut g = game(Mode::Edge);
         g.update(10., None);
-        assert!(g.paused);
+        assert!(g.paused && g.beat().is_none());
         assert_eq!(g.power(), 0.)
     }
 }

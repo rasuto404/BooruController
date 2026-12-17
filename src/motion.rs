@@ -213,7 +213,8 @@ impl Player {
         }
         self.track
             .as_ref()?
-            .at(ms, self.mode == Mode::Pawscript && self.repeat)
+            // Videos play in full, so a generated pattern can be shorter than its slide.
+            .at(ms, self.mode != Mode::Pawscript || self.repeat)
     }
     pub fn save_random(&self, path: &Path) -> Result<(), String> {
         self.track.as_ref().ok_or("No pattern yet.")?.save(path)
@@ -235,6 +236,17 @@ mod tests {
         for data in ["", "{}", r#"{"actions":[{"at":4,"pos":1}]}"#] {
             assert!(Track::parse(data.as_bytes()).is_err());
         }
+    }
+    #[test]
+    fn random_pattern_repeats_through_a_long_video() {
+        let mut player = Player {
+            mode: Mode::Random,
+            ..Default::default()
+        };
+        player.begin(1, "clip.mp4", 5000);
+        let level = player.sample(2000, None);
+        assert!(level.is_some());
+        assert_eq!(player.sample(62_000, None), level);
     }
     #[test]
     fn random_roundtrip() {

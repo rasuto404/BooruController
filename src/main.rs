@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, mpsc::Receiver},
     time::{Duration, Instant},
 };
 
@@ -134,7 +134,7 @@ struct BooruView {
     browser: Option<browser::Browser>,
     browser_downloads: Option<tempfile::TempDir>,
     accounts: [BooruAccount; Site::ALL.len()],
-    job: Option<std::sync::mpsc::Receiver<BooruResult>>,
+    job: Option<Receiver<BooruResult>>,
     next_query: Option<BooruQuery>,
     results: Vec<String>,
     thumbnails: BTreeMap<String, String>,
@@ -359,21 +359,18 @@ impl BooruView {
     fn start_query(&mut self, ctx: &Context, query: BooruQuery, sign_in: bool) {
         let site = query.site;
         let account = &self.accounts[site as usize];
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
         let login = if site.account_options().is_some() && (sign_in || account.signed_in) {
             account.login.clone()
         } else {
             ApiLogin::default()
         };
-        self.job = Some(rx);
         self.status = if sign_in {
             format!("Checking {} account…", site.label())
         } else {
             format!("Loading {} page {}…", site.label(), query.page)
         };
-        std::thread::spawn(move || {
-            let result = if sign_in {
+        self.job = Some(background(ctx, move || {
+            if sign_in {
                 BooruResult::SignIn(site, booru::sign_in(site, &login))
             } else {
                 let results = if query.public {
@@ -389,10 +386,8 @@ impl BooruView {
                     )
                 };
                 BooruResult::Search(query, results)
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
+            }
+        }));
     }
     fn receive(&mut self) {
         let Some(result) = self.job.as_ref().and_then(|job| job.try_recv().ok()) else {
@@ -401,7 +396,6 @@ impl BooruView {
         self.job = None;
         match result {
             BooruResult::SignIn(site, Ok(())) => {
-                self.watch = None;
                 self.next_query = None;
                 self.accounts[site as usize].signed_in = true;
                 self.status = format!("Signed in to {} for this run.", site.label());
@@ -410,7 +404,6 @@ impl BooruView {
             BooruResult::Search(query, Err(error)) => self.search_error(query.site, error),
             BooruResult::Search(mut query, Ok(page)) => {
                 if query.public {
-                    self.watch = None;
                     self.applied = query.options;
                 }
                 let mut keys = Vec::new();
@@ -541,7 +534,7 @@ struct App {
     session_frame: Option<TextureHandle>,
     waiting_for_media: bool,
     reset: cleanup::Review,
-    trashing: Option<std::sync::mpsc::Receiver<cleanup::Report>>,
+    trashing: Option<Receiver<cleanup::Report>>,
     // Set once the quit prompt is confirmed, so the next close request goes through.
     quitting: bool,
     motion: motion::Player,
@@ -574,7 +567,7 @@ struct App {
     last: Instant,
     sound: Option<(OutputStream, OutputStreamHandle)>,
     picture_index: usize,
-    import: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    import: Option<Receiver<Vec<String>>>,
 }
 
 impl App {
@@ -1233,18 +1226,13 @@ impl App {
             return;
         }
         let nested = self.settings.photos.nested;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        self.import = Some(receiver);
-        std::thread::spawn(move || {
-            let images = paths
+        self.import = Some(background(ctx, move || {
+            paths
                 .iter()
                 .flat_map(|p| collect_images(p, nested))
                 .take(20_000)
-                .collect();
-            let _ = sender.send(images);
-            ctx.request_repaint();
-        });
+                .collect()
+        }));
     }
 
     fn keys(&mut self, ctx: &Context) {
@@ -1316,6 +1304,20 @@ impl App {
     }
 }
 
+/// Runs work on a thread and redraws when the result is ready.
+fn background<T: Send + 'static>(
+    ctx: &Context,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let ctx = ctx.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    rx
+}
+
 // Retain one timestamp per surface, never one per file or frame.
 fn appearance(ui: &Ui, id: Id, value: impl std::hash::Hash) -> f32 {
     let duration = ui.style().animation_time as f64;
@@ -1340,6 +1342,47 @@ fn appearance(ui: &Ui, id: Id, value: impl std::hash::Hash) -> f32 {
     1. - 0.85 * (1. - t).powi(3)
 }
 
+/// A button whose fill fades in while `on`.
+fn toggle(ui: &Ui, id: impl std::hash::Hash, label: &'static str, on: bool) -> Button<'static> {
+    let amount = if ui.style().animation_time == 0. {
+        f32::from(on)
+    } else {
+        ui.ctx().animate_bool(Id::new(id), on)
+    };
+    let text = RichText::new(label)
+        .strong()
+        .color(if amount > 0.45 { BG } else { INK });
+    let button = Button::new(text).corner_radius(18).stroke(Stroke::NONE);
+    if amount > 0. {
+        button.fill(CARD.lerp_to_gamma(ORANGE, amount))
+    } else {
+        button.frame(false)
+    }
+}
+
+/// A playback bar. Returns the time to show and, on release, the time to seek to.
+/// Holds the dragged time so playback does not pull the handle back.
+fn scrub(ui: &mut Ui, id: Id, position: u64, total: u64) -> (u64, Option<u64>) {
+    let held = ui.data(|data| data.get_temp::<u64>(id));
+    let mut at = held.unwrap_or(position).min(total);
+    ui.spacing_mut().slider_width = 220.;
+    let bar = ui
+        .add(Slider::new(&mut at, 0..=total).show_value(false))
+        .on_hover_text("Playback position");
+    if bar.dragged() {
+        ui.data_mut(|data| data.insert_temp(id, at));
+        return (at, None);
+    }
+    let released = bar.drag_stopped() || bar.changed() || held.is_some();
+    if released {
+        ui.data_mut(|data| data.remove::<u64>(id));
+    }
+    (at, released.then_some(at))
+}
+fn clock(ms: u64) -> String {
+    format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
+}
+
 fn nav(ui: &mut Ui, page: &mut Page) {
     Frame::new()
         .corner_radius(25)
@@ -1355,33 +1398,8 @@ fn nav(ui: &mut Ui, page: &mut Page) {
                     (Page::Player, "Player"),
                     (Page::Intiface, "Devices"),
                 ] {
-                    let selected = *page == dest;
-                    let amount = if ui.style().animation_time == 0. {
-                        if selected { 1. } else { 0. }
-                    } else {
-                        ui.ctx().animate_bool(Id::new(("nav", label)), selected)
-                    };
-                    let fill = Color32::from_rgb(
-                        (CARD.r() as f32 + (ORANGE.r() - CARD.r()) as f32 * amount) as u8,
-                        (CARD.g() as f32 + (ORANGE.g() - CARD.g()) as f32 * amount) as u8,
-                        (CARD.b() as f32 + (ORANGE.b() - CARD.b()) as f32 * amount) as u8,
-                    );
-                    let text =
-                        RichText::new(label)
-                            .strong()
-                            .color(if amount > 0.45 { BG } else { INK });
-                    let button = Button::new(text)
-                        .min_size(vec2(84., 32.))
-                        .corner_radius(18)
-                        .stroke(Stroke::NONE);
-                    if ui
-                        .add(if amount > 0. {
-                            button.fill(fill)
-                        } else {
-                            button.frame(false)
-                        })
-                        .clicked()
-                    {
+                    let button = toggle(ui, ("nav", label), label, *page == dest);
+                    if ui.add(button.min_size(vec2(84., 32.))).clicked() {
                         *page = dest;
                     }
                 }
@@ -1430,14 +1448,24 @@ impl App {
                 }
             });
         });
+        self.two_columns(ui, Self::session_pacing, Self::session_media);
+    }
+
+    /// Puts two groups side by side, or stacks them in a narrow window.
+    fn two_columns(
+        &mut self,
+        ui: &mut Ui,
+        left: fn(&mut Self, &mut Ui),
+        right: fn(&mut Self, &mut Ui),
+    ) {
         if ui.available_width() >= 820. {
             ui.columns(2, |columns| {
-                self.session_pacing(&mut columns[0]);
-                self.session_media(&mut columns[1]);
+                left(self, &mut columns[0]);
+                right(self, &mut columns[1]);
             });
         } else {
-            self.session_pacing(ui);
-            self.session_media(ui);
+            left(self, ui);
+            right(self, ui);
         }
     }
 
@@ -1693,15 +1721,7 @@ impl App {
 
     fn pictures(&mut self, ui: &mut Ui) {
         self.heading(ui, "Local media");
-        if ui.available_width() >= 820. {
-            ui.columns(2, |columns| {
-                self.media_import(&mut columns[0]);
-                self.media_library_settings(&mut columns[1]);
-            });
-        } else {
-            self.media_import(ui);
-            self.media_library_settings(ui);
-        }
+        self.two_columns(ui, Self::media_import, Self::media_library_settings);
         let deck = self.settings.photos.deck();
         if deck.is_empty() {
             secondary(
@@ -1878,7 +1898,9 @@ impl App {
         }
         scroll.show(ui, |ui| {
             if self.booru.results.is_empty() || self.booru.edit_search {
-                self.search_panel(ui, busy);
+                ui.add_enabled_ui(!busy, |ui| {
+                    self.two_columns(ui, Self::booru_search_settings, Self::booru_import_settings)
+                });
             }
             self.booru_gallery(ui);
             if let Some(query) = self.booru.next_query.clone()
@@ -2001,20 +2023,6 @@ impl App {
         }
     }
 
-    fn search_panel(&mut self, ui: &mut Ui, busy: bool) {
-        ui.add_enabled_ui(!busy, |ui| {
-            if ui.available_width() >= 820. {
-                ui.columns(2, |columns| {
-                    self.booru_search_settings(&mut columns[0]);
-                    self.booru_import_settings(&mut columns[1]);
-                });
-            } else {
-                self.booru_search_settings(ui);
-                self.booru_import_settings(ui);
-            }
-        });
-    }
-
     fn booru_search_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             section_title(ui, "Search filters");
@@ -2032,7 +2040,6 @@ impl App {
                     .labelled_by(label.id);
             });
             if self.booru.site != previous {
-                self.booru.watch = None;
                 self.booru.next_query = None;
                 self.booru.links.clear();
                 self.booru.status.clear();
@@ -2333,32 +2340,12 @@ impl App {
                 }
                 if track.duration_ms > 0 {
                     ui.horizontal(|ui| {
-                        let seek_id = ui.id().with(("spotify-seek", &track.uri));
-                        let held = ui.data(|data| data.get_temp::<u32>(seek_id));
-                        let mut position = held
-                            .unwrap_or(self.spotify_position_ms)
-                            .min(track.duration_ms);
-                        ui.spacing_mut().slider_width = 220.;
-                        let bar = ui
-                            .add(
-                                Slider::new(&mut position, 0..=track.duration_ms).show_value(false),
-                            )
-                            .on_hover_text("Spotify playback position");
-                        let clock = |ms| {
-                            let seconds = ms / 1000;
-                            format!("{}:{:02}", seconds / 60, seconds % 60)
-                        };
-                        secondary(
-                            ui,
-                            &format!("{} / {}", clock(position), clock(track.duration_ms)),
-                        );
-                        if bar.dragged() {
-                            ui.data_mut(|data| data.insert_temp(seek_id, position));
-                        } else if bar.drag_stopped() || bar.changed() || held.is_some() {
-                            ui.data_mut(|data| data.remove::<u32>(seek_id));
-                            if let Some(client) = &self.spotify {
-                                client.send(spotify::Request::Seek(position));
-                            }
+                        let id = ui.id().with(("spotify-seek", &track.uri));
+                        let total = track.duration_ms.into();
+                        let (at, seek) = scrub(ui, id, self.spotify_position_ms.into(), total);
+                        secondary(ui, &format!("{} / {}", clock(at), clock(total)));
+                        if let Some(at) = seek {
+                            client.send(spotify::Request::Seek(at as u32));
                         }
                     });
                 }
@@ -2376,36 +2363,9 @@ impl App {
                 // Transport: previous / play-pause / next, animated like nav.
                 let playing = self.spotify_playing;
                 let has_track = self.spotify_track.is_some();
-                let amount = if ui.style().animation_time == 0. {
-                    if playing { 1. } else { 0. }
-                } else {
-                    ui.ctx().animate_bool(Id::new("spotify-play"), playing)
-                };
-                let fill = Color32::from_rgb(
-                    (CARD.r() as f32 + (ORANGE.r() - CARD.r()) as f32 * amount) as u8,
-                    (CARD.g() as f32 + (ORANGE.g() - CARD.g()) as f32 * amount) as u8,
-                    (CARD.b() as f32 + (ORANGE.b() - CARD.b()) as f32 * amount) as u8,
-                );
                 let label = if playing { "Pause" } else { "Play" };
-                let button = Button::new(RichText::new(label).strong().color(if amount > 0.45 {
-                    BG
-                } else {
-                    INK
-                }))
-                .min_size(vec2(96., 34.))
-                .corner_radius(18)
-                .stroke(Stroke::NONE);
-                if ui
-                    .add_enabled(
-                        has_track,
-                        if amount > 0. {
-                            button.fill(fill)
-                        } else {
-                            button.frame(false)
-                        },
-                    )
-                    .clicked()
-                {
+                let button = toggle(ui, "spotify-play", label, playing).min_size(vec2(96., 34.));
+                if ui.add_enabled(has_track, button).clicked() {
                     client.send(spotify::Request::SetPlaying(!playing));
                 }
                 let pill = |ui: &mut Ui, text: &str, request: spotify::Request| {
@@ -2678,22 +2638,10 @@ impl App {
                 secondary(ui, "Audio unavailable");
             }
             if let Some(total) = movie.duration() {
-                // Holds the dragged time so playback does not pull the handle back; seeks on release.
-                let id = Id::new("scrub");
-                let held = ui.data(|d| d.get_temp::<f32>(id));
-                let mut at = held.unwrap_or(movie.position().min(total) as f32 / 1000.);
-                ui.spacing_mut().slider_width = 220.;
-                let bar =
-                    ui.add(Slider::new(&mut at, 0.0..=total as f32 / 1000.).show_value(false));
-                let clock = |s: f32| format!("{}:{:02}", s as u64 / 60, s as u64 % 60);
-                ui.label(format!("{} / {}", clock(at), clock(total as f32 / 1000.)));
-                if bar.dragged() {
-                    ui.data_mut(|d| d.insert_temp(id, at));
-                } else if bar.drag_stopped() || bar.changed() || held.is_some() {
-                    ui.data_mut(|d| d.remove::<f32>(id));
-                    if let Some(movie) = &mut self.preview.movie {
-                        movie.seek((at * 1000.) as u64);
-                    }
+                let (at, seek) = scrub(ui, Id::new("scrub"), movie.position(), total);
+                ui.label(format!("{} / {}", clock(at), clock(total)));
+                if let (Some(at), Some(movie)) = (seek, &mut self.preview.movie) {
+                    movie.seek(at);
                 }
             }
         }
@@ -2803,12 +2751,7 @@ impl App {
         let game = self.game.as_ref().unwrap();
         let phase = game.phase;
         let paused = game.paused;
-        let rate = if paused || (game.phase == Phase::Finish && game.opts.quiet_end) {
-            0.
-        } else {
-            game.rate
-        };
-        let beat = rate > 0. && (game.phase_time * rate).fract() < 0.23;
+        let beat = game.beat();
         let rest = game.rest();
         let color = if rest { MINT } else { ORANGE };
         let background = game.opts.colors[usize::from(rest)];
@@ -2853,7 +2796,7 @@ impl App {
             });
         });
         let [r, g, b] = background;
-        let fill = if beat && pulse == Pulse::Background {
+        let fill = if beat == Some(true) && pulse == Pulse::Background {
             Color32::from_rgb(
                 r.saturating_add(26),
                 g.saturating_add(15),
@@ -2871,7 +2814,9 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(label).size(30.).color(color).strong());
-                    if pulse == Pulse::Circle && rate > 0. {
+                    if pulse == Pulse::Circle
+                        && let Some(beat) = beat
+                    {
                         let (rect, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
                         ui.painter().circle_filled(
                             rect.center(),
@@ -3023,7 +2968,6 @@ impl eframe::App for App {
 
 // Holds an exclusive lock for the life of the process; the OS releases it on exit or crash.
 fn already_running() -> bool {
-    use std::os::fd::AsRawFd;
     let path = std::env::temp_dir().join("booru-controller.lock");
     let Ok(file) = fs::OpenOptions::new()
         .create(true)
@@ -3033,8 +2977,7 @@ fn already_running() -> bool {
     else {
         return false;
     };
-    // SAFETY: flock only reads the descriptor, which stays open below.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if file.try_lock().is_err() {
         return true;
     }
     std::mem::forget(file);
@@ -3052,7 +2995,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     // After the lock, so a second copy never deletes the running copy's cache.
-    booru::remove_stale_cache();
+    booru::remove_stale_folders(&std::env::temp_dir());
     eframe::run_native(
         "BooruController for macOS",
         eframe::NativeOptions {
@@ -3073,6 +3016,50 @@ fn main() -> eframe::Result<()> {
 mod ui_tests {
     use super::*;
 
+    /// Every visible text with its place on screen.
+    pub(crate) fn texts(output: &FullOutput) -> Vec<(String, Rect)> {
+        let text = |shape: &epaint::ClippedShape| match &shape.shape {
+            Shape::Text(t) => Some((
+                t.galley.text().to_owned(),
+                Rect::from_min_size(t.pos, t.galley.size()),
+            )),
+            _ => None,
+        };
+        output.shapes.iter().filter_map(text).collect()
+    }
+
+    pub(crate) fn find_text(output: &FullOutput, label: &str) -> Rect {
+        let texts = texts(output);
+        let found = texts.iter().find(|(text, _)| text == label);
+        found.unwrap_or_else(|| panic!("missing {label}: {texts:?}")).1
+    }
+
+    fn joined(output: &FullOutput) -> String {
+        let texts: Vec<_> = texts(output).into_iter().map(|(text, _)| text).collect();
+        texts.join("\n")
+    }
+
+    /// Events for one frame that press or release the mouse.
+    pub(crate) fn mouse(pos: Pos2, pressed: bool) -> Vec<eframe::egui::Event> {
+        vec![
+            eframe::egui::Event::PointerMoved(pos),
+            eframe::egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn screen(size: Vec2, events: Vec<eframe::egui::Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        }
+    }
+
     fn start_test_session(app: &mut App) {
         let game = app.build_session().unwrap();
         app.begin_session(game, Preview::default());
@@ -3083,54 +3070,19 @@ mod ui_tests {
     }
 
     fn booru_output(ctx: &Context, app: &mut App, events: Vec<eframe::egui::Event>) -> FullOutput {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 710.))),
-            events,
-            ..Default::default()
-        };
-        ctx.run(input, |ctx| {
+        ctx.run(screen(vec2(900., 710.), events), |ctx| {
             CentralPanel::default().show(ctx, |ui| app.booru(ui));
         })
     }
 
     fn render_form(ctx: &Context, app: &mut App, events: Vec<eframe::egui::Event>) -> String {
-        booru_output(ctx, app, events)
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        joined(&booru_output(ctx, app, events))
     }
 
     fn click_booru(ctx: &Context, app: &mut App, label: &str) {
-        let output = booru_output(ctx, app, vec![]);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() / 2.)
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("Missing Booru control {label}"));
+        let pos = find_text(&booru_output(ctx, app, vec![]), label).center();
         for pressed in [true, false] {
-            booru_output(
-                ctx,
-                app,
-                vec![
-                    eframe::egui::Event::PointerMoved(pos),
-                    eframe::egui::Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
+            booru_output(ctx, app, mouse(pos, pressed));
         }
     }
 
@@ -3151,11 +3103,7 @@ mod ui_tests {
             for width in [590., 960.] {
                 let ctx = Context::default();
                 let mut app = App::with_settings(Settings::default());
-                let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
-                    ..Default::default()
-                };
-                let output = ctx.run(input, |ctx| {
+                let output = ctx.run(screen(vec2(width, 1400.), vec![]), |ctx| {
                     CentralPanel::default().show(ctx, |ui| match page {
                         Page::Session => app.setup(ui),
                         Page::Pictures => app.pictures(ui),
@@ -3163,18 +3111,8 @@ mod ui_tests {
                         _ => unreachable!(),
                     });
                 });
-                let origin = |label| {
-                    output
-                        .shapes
-                        .iter()
-                        .find_map(|shape| match &shape.shape {
-                            Shape::Text(text) if text.galley.text() == label => Some(text.pos),
-                            _ => None,
-                        })
-                        .unwrap()
-                };
-                let start = origin(first);
-                let end = origin(second);
+                let start = find_text(&output, first).min;
+                let end = find_text(&output, second).min;
                 if width < 820. {
                     assert!((start.x - end.x).abs() < 2. && end.y > start.y);
                 } else {
@@ -3211,15 +3149,7 @@ mod ui_tests {
         let output = ctx.run(RawInput::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| app.player(ui));
         });
-        let text = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                Shape::Text(text) => Some(text.galley.text()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = joined(&output);
         for label in ["Example song", "Example artist", "0:42 / 3:05", "Pause"] {
             assert!(text.contains(label), "{text}");
         }
@@ -3353,6 +3283,21 @@ mod ui_tests {
         assert!(app.booru.links.is_empty() && app.booru.job.is_none());
         assert!(file.exists());
     }
+    #[test]
+    fn importing_continues_after_a_search_or_sign_in() {
+        let mut app = App::with_settings(Settings::default());
+        let folder = tempfile::tempdir().unwrap();
+        assert!(app.booru.start_watch(&Context::default(), folder.path().to_owned(), false));
+        let query = app.booru.search_query();
+        let page = booru::SearchPage {
+            posts: vec![],
+            has_more: false,
+        };
+        deliver(&mut app, BooruResult::Search(query, Ok(page)));
+        deliver(&mut app, BooruResult::SignIn(Site::Gelbooru, Ok(())));
+        assert!(app.booru.watch.is_some());
+    }
+
     #[test]
     fn new_browser_download_waits_for_the_next_session() {
         let mut app = App::with_settings(Settings::default());
@@ -3493,24 +3438,10 @@ mod ui_tests {
         assert_eq!(app.motion.mode, motion::Mode::Off);
         app.motion.mode = motion::Mode::Pawscript;
         app.motion.match_local = true;
-        let ui = ctx.run(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 710.))),
-                ..Default::default()
-            },
-            |ctx| {
-                CentralPanel::default().show(ctx, |ui| app.setup(ui));
-            },
-        );
-        let text = ui
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let output = ctx.run(screen(vec2(900., 710.), vec![]), |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.setup(ui));
+        });
+        let text = joined(&output);
         for label in [
             "Random",
             "Media sync",
@@ -3701,7 +3632,7 @@ mod ui_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(app.game.is_none());
-        assert!(app.notice.contains("Could not prepare item 3 of 3"), "{}", app.notice);
+        assert!(app.notice.contains("item 3 of 3, missing.png"), "{}", app.notice);
     }
     #[test]
     fn edge_rest_keeps_the_toy_running() {
@@ -3781,30 +3712,14 @@ mod ui_tests {
         app: &mut App,
         ctx: &Context,
         events: Vec<eframe::egui::Event>,
-    ) -> Vec<(String, Pos2)> {
-        let output = ctx.run(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980., 780.))),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                CentralPanel::default().show(ctx, |ui| app.intiface(ui));
-            },
-        );
-        output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Text(t) => Some((t.galley.text().into(), t.pos + t.galley.size() / 2.)),
-                _ => None,
-            })
-            .collect()
+    ) -> FullOutput {
+        ctx.run(screen(vec2(980., 780.), events), |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.intiface(ui));
+        })
     }
 
     #[test]
     fn profile_toggle_limit_test_and_repairing() {
-        use eframe::egui::Event::{PointerButton as Press, PointerMoved};
         let ctx = Context::default();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
@@ -3815,29 +3730,12 @@ mod ui_tests {
         assert_eq!(app.enabled_devices().count(), 1);
         assert!(app.drive_requests().is_empty());
         let click = |app: &mut App, label: &str| {
-            let screen = device_screen(app, &ctx, vec![]);
-            let pos = screen
-                .iter()
-                .find(|(t, _)| t == label)
-                .unwrap_or_else(|| panic!("missing {label}: {screen:?}"))
-                .1;
+            let pos = find_text(&device_screen(app, &ctx, vec![]), label).center();
             for pressed in [true, false] {
-                device_screen(
-                    app,
-                    &ctx,
-                    vec![
-                        PointerMoved(pos),
-                        Press {
-                            pos,
-                            button: PointerButton::Primary,
-                            pressed,
-                            modifiers: Modifiers::default(),
-                        },
-                    ],
-                );
+                device_screen(app, &ctx, mouse(pos, pressed));
             }
         };
-        let screen = device_screen(&mut app, &ctx, vec![]);
+        let screen = texts(&device_screen(&mut app, &ctx, vec![]));
         assert!(screen.iter().any(|(label, _)| label == "Vibrate"));
         assert!(!screen.iter().any(|(label, _)| matches!(
             label.as_str(),
@@ -3922,11 +3820,7 @@ mod ui_tests {
                 })
                 .collect();
             ctx.run(
-                RawInput {
-                    events,
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 768.))),
-                    ..Default::default()
-                },
+                screen(vec2(1024., 768.), events),
                 |ctx| {
                     app.keys(ctx);
                     if app.fullscreen {
@@ -3947,14 +3841,6 @@ mod ui_tests {
             frame(&mut app, None);
         }
         let output = frame(&mut app, None);
-        let text: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect();
         for label in [
             "Warm-up",
             "Pause",
@@ -3962,7 +3848,7 @@ mod ui_tests {
             "Exit full screen",
             "End session",
         ] {
-            assert!(text.contains(&label), "{text:?}");
+            find_text(&output, label);
         }
         frame(&mut app, Some(Key::Escape));
         assert!(!app.fullscreen && app.game.as_ref().unwrap().paused);
@@ -3975,27 +3861,10 @@ mod ui_tests {
         app.page = Page::Intiface;
         let dev=Device::parse(&serde_json::json!({"DeviceIndex":3,"DeviceName":"Demo","DeviceMessages":{"ScalarCmd":[{"ActuatorType":"Vibrate"},{"ActuatorType":"Oscillate"}]}})).unwrap();
         app.set_devices(vec![dev.clone()]);
-        let screen = device_screen(&mut app, &ctx, vec![]);
-        let label = screen
-            .iter()
-            .find(|(name, _)| name == "Oscillate")
-            .unwrap()
-            .1;
-        let pos = label + vec2(137., 0.);
+        let label = find_text(&device_screen(&mut app, &ctx, vec![]), "Oscillate");
+        let pos = label.center() + vec2(137., 0.);
         for pressed in [true, false] {
-            device_screen(
-                &mut app,
-                &ctx,
-                vec![
-                    eframe::egui::Event::PointerMoved(pos),
-                    eframe::egui::Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::default(),
-                    },
-                ],
-            );
+            device_screen(&mut app, &ctx, mouse(pos, pressed));
         }
         let limit = app.settings.profiles[&dev.key].limits.oscillation;
         assert_ne!(limit, 30);

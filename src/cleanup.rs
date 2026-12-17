@@ -1,6 +1,7 @@
 // Only inspect local photos. Neither URLs nor the review list are saved.
-use crate::{booru::host_is, downloads::numbered};
+use crate::{background, booru::host_is, downloads::numbered};
 use eframe::egui::{self, Context};
+use objc2_foundation::{NSFileManager, NSURL};
 use std::{
     collections::BTreeSet,
     ffi::CString,
@@ -8,8 +9,7 @@ use std::{
     io::Cursor,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::mpsc::{Receiver, TryRecvError},
 };
 
 fn booru_origin(path: &Path) -> bool {
@@ -146,18 +146,6 @@ fn move_selected(list: List, trash: impl Fn(&Path) -> bool) -> Report {
     }
     report
 }
-fn background<T: Send + 'static>(
-    ctx: &Context,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Receiver<T> {
-    let ctx = ctx.clone();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-        ctx.request_repaint();
-    });
-    rx
-}
 
 impl List {
     fn selected(&self) -> usize {
@@ -167,10 +155,11 @@ impl List {
         (self.selected() > 0).then(|| {
             background(ctx, move || {
                 move_selected(self, |path| {
-                    Command::new("/usr/bin/trash")
-                        .arg(path)
-                        .output()
-                        .is_ok_and(|out| out.status.success())
+                    NSURL::from_file_path(path).is_some_and(|url| {
+                        NSFileManager::defaultManager()
+                            .trashItemAtURL_resultingItemURL_error(&url, None)
+                            .is_ok()
+                    })
                 })
             })
         })
@@ -399,7 +388,8 @@ mod tests {
 
     #[test]
     fn cancel_and_confirm_quit() {
-        use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+        use crate::ui_tests::{find_text, mouse};
+        use egui::RawInput;
         for (button, confirmed) in [("Cancel", false), ("Quit", true)] {
             let ctx = Context::default();
             let mut review = Review {
@@ -428,27 +418,9 @@ mod tests {
             for _ in 0..3 {
                 render(vec![]);
             }
-            let output = render(vec![]);
-            let pos = output
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Text(t) if t.galley.text() == button => {
-                        Some(t.pos + t.galley.size() / 2.)
-                    }
-                    _ => None,
-                })
-                .expect("visible quit action");
+            let pos = find_text(&render(vec![]), button).center();
             for pressed in [true, false] {
-                render(vec![
-                    Event::PointerMoved(pos),
-                    Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::default(),
-                    },
-                ]);
+                render(mouse(pos, pressed));
             }
             assert!(!review.open);
             assert_eq!(result.is_some(), confirmed);

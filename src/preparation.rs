@@ -1,4 +1,4 @@
-use crate::{booru, game::Game, guest, library::Preview, media};
+use crate::{booru, game::Game, guest, library::{self, Preview}, media};
 use eframe::egui::Context;
 use std::sync::{
     Arc,
@@ -39,11 +39,15 @@ impl Preparation {
                     let (url, path) = booru::preload_file(&key, options, cancelled)?;
                     if let Some(format) = media::format(&url) {
                         media::validate(&ctx, url, format, cancelled)
+                    } else if key.starts_with("https://") {
+                        library::decode(&path).map(|_| ()).map_err(|error| error.to_string())
                     } else {
-                        crate::library::decode(&path).map(|_| ()).map_err(|error| error.to_string())
+                        library::check_header(&path)
                     }
                 };
-                check().map_err(|error| format!("Could not prepare item {} of {total}. {error}", i + 1))?;
+                // The deck is shuffled, so the position alone cannot identify a file.
+                let name = key.rsplit('/').next().unwrap_or(&key);
+                check().map_err(|error| format!("Could not prepare item {} of {total}, {name}. {error}", i + 1))?;
                 progress.store(i + 1, Ordering::Relaxed);
                 ctx.request_repaint();
                 Ok(())

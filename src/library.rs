@@ -1,3 +1,4 @@
+use crate::background;
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
@@ -6,13 +7,14 @@ use std::{
     fs,
     io::{BufRead, Cursor, Seek},
     path::Path,
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{Receiver, TryRecvError},
 };
 
 pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "bmp", "webp", "gif", "webm", "mp4", "mov", "m4v",
 ];
 const MAX_IMAGES: usize = 20_000;
+const MAX_SIDE: u32 = 10_000;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,7 +90,7 @@ pub struct Preview {
     /// Video volume, 0 to 1. Copied from settings every frame.
     pub volume: f32,
     pub visible: bool,
-    job: Option<(String, Receiver<Decoded>)>,
+    job: Option<Receiver<Decoded>>,
     loaded: bool,
     pub texture: Option<TextureHandle>,
     pub error: Option<String>,
@@ -165,15 +167,11 @@ impl Preview {
                 {
                     self.target = Some(address);
                 } else {
-                    let (tx, rx) = mpsc::channel();
-                    self.lookup = Some(rx);
-                    let ctx = ctx.clone();
                     let opts = self.guest;
                     let post = post.to_owned();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(crate::guest::resolve(&post, opts));
-                        ctx.request_repaint();
-                    });
+                    self.lookup = Some(background(ctx, move || {
+                        crate::guest::resolve(&post, opts)
+                    }));
                 }
             } else {
                 self.target = path.map(str::to_owned);
@@ -190,7 +188,7 @@ impl Preview {
                     self.target = Some(url);
                 }
                 Ok(Err(error)) => self.error = Some(error),
-                Err(mpsc::TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => return,
                 Err(_) => self.error = Some("The post request stopped.".into()),
             }
             self.lookup = None;
@@ -220,36 +218,27 @@ impl Preview {
             }
             return;
         }
-        if let Some((request, receiver)) = &self.job {
-            match receiver.try_recv() {
-                Ok(result) => {
-                    if Some(request) == self.target.as_ref() {
-                        match result {
-                            Ok(image) => {
-                                self.texture =
-                                    Some(ctx.load_texture("photo", image, TextureOptions::LINEAR))
-                            }
-                            Err(error) => self.error = Some(error),
-                        }
-                        self.loaded = true;
-                    }
-                    self.job = None;
+        if let Some(job) = &self.job {
+            let result = match job.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(_) => Err("The picture could not be decoded.".into()),
+            };
+            match result {
+                Ok(image) => {
+                    self.texture = Some(ctx.load_texture("photo", image, TextureOptions::LINEAR))
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.job = None,
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(error) => self.error = Some(error),
             }
+            self.loaded = true;
+            self.job = None;
         }
         if !self.loaded
-            && self.job.is_none()
-            && let Some(key) = &self.target
+            && let Some(path) = self.target.clone()
         {
-            let (tx, rx) = mpsc::channel();
-            let path = key.clone();
             let post = self.key.clone().filter(|p| crate::guest::is_post(p));
-            let ctx = ctx.clone();
-            self.job = Some((key.clone(), rx));
-            std::thread::spawn(move || {
-                let result = if let Some(file) = crate::booru::cached(&path) {
+            self.job = Some(background(ctx, move || {
+                if let Some(file) = crate::booru::cached(&path) {
                     decode(&file).map_err(|_| "The downloaded file is not a supported picture.".to_owned())
                 } else if path.starts_with("https://") {
                     crate::booru::picture_bytes(&path, post.as_deref()).and_then(|bytes| {
@@ -260,12 +249,23 @@ impl Preview {
                 } else {
                     decode(Path::new(&path))
                         .map_err(|_| "The local picture could not be opened.".to_owned())
-                };
-                let _ = tx.send(result);
-                ctx.request_repaint();
-            });
+                }
+            }));
         }
     }
+}
+
+/// Checks type and size without decoding, so a large local library starts quickly.
+pub fn check_header(path: &Path) -> Result<(), String> {
+    let (width, height) = ImageReader::open(path)
+        .and_then(ImageReader::with_guessed_format)
+        .map_err(|error| error.to_string())?
+        .into_dimensions()
+        .map_err(|error| error.to_string())?;
+    if width.max(height) > MAX_SIDE {
+        return Err(format!("Pictures can be up to {MAX_SIDE} pixels wide or tall."));
+    }
+    Ok(())
 }
 
 pub fn decode(path: &Path) -> image::ImageResult<ColorImage> {
@@ -294,8 +294,8 @@ fn decode_sized(
 ) -> image::ImageResult<ColorImage> {
     let mut reader = reader.with_guessed_format()?;
     let mut limits = Limits::default();
-    limits.max_image_width = Some(10_000);
-    limits.max_image_height = Some(10_000);
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(180_000_000);
     reader.limits(limits);
     let image = reader.decode()?;
@@ -326,6 +326,8 @@ mod tests {
         let files = collect_images(&path, false);
         assert_eq!(files.len(), 1);
         assert_eq!(decode(&path).unwrap().size, [16, 9]);
+        assert!(check_header(&path).is_ok());
+        assert!(check_header(Path::new("missing.png")).is_err());
         let mut library = Library::default();
         assert_eq!(library.merge(files.clone()), 1);
         assert_eq!(library.merge(files.clone()), 0);

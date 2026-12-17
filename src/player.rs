@@ -182,22 +182,21 @@ impl App {
         if let Some(game) = &self.game {
             let color = if game.rest() { MINT } else { ORANGE };
             let pulse = game.opts.pulse;
-            let beat = !game.paused
-                && game.rate > 0.
-                && !(game.phase == Phase::Finish && game.opts.quiet_end)
-                && (game.phase_time * game.rate).fract() < 0.23;
+            let beat = game.beat();
             Area::new("session-hud".into())
                 .anchor(Align2::CENTER_TOP, vec2(0., 20.))
                 .movable(false)
                 .show(ctx, |ui| {
                     let mut frame = glass();
-                    if beat && pulse == Pulse::Background {
+                    if beat == Some(true) && pulse == Pulse::Background {
                         frame = frame.stroke(Stroke::new(3_f32, color));
                     }
                     frame.show(ui, |ui| {
                         ui.set_width(width);
                         ui.horizontal(|ui| {
-                            if pulse == Pulse::Circle && game.rate > 0. {
+                            if pulse == Pulse::Circle
+                                && let Some(beat) = beat
+                            {
                                 let (dot, _) =
                                     ui.allocate_exact_size(vec2(20., 20.), Sense::hover());
                                 ui.painter().circle_filled(

@@ -105,6 +105,8 @@ pub fn search(tags: &str, opts: Options, page: usize, limit: usize) -> Result<Se
 }
 fn original(doc: &Document, opts: Options) -> Result<String, String> {
     // Prefer the playable video source over a poster, or the full GIF over a still sample.
+    // The list can hold still posts from earlier searches, so fall back to the picture.
+    let mut still = None;
     for (selector, attr) in [
         ("video#gelcomVideoPlayer source[type='video/webm']", "src"),
         (
@@ -125,12 +127,15 @@ fn original(doc: &Document, opts: Options) -> Result<String, String> {
                 continue;
             };
             if opts.animated && crate::media::format(url.as_str()).is_none() {
+                still.get_or_insert(url);
                 continue;
             }
             return Ok(url.into());
         }
     }
-    Err("No playable public file on this post. Try Next or view the post in a browser.".into())
+    still.map(Into::into).ok_or_else(|| {
+        "No playable public file on this post. Try Next or view the post in a browser.".into()
+    })
 }
 pub fn resolve(post: &str, opts: Options) -> Result<String, String> {
     if !is_post(post) {
@@ -200,6 +205,17 @@ mod tests {
                 .unwrap()
                 .ends_with(".gif")
         );
+        let animated = Options {
+            animated: true,
+            ..opts
+        };
+        for (image, want) in [("full.gif", "full.gif"), ("full.jpg", "sample.jpg")] {
+            let doc = Document::from(format!(
+                r#"<meta property="og:image" content="https://img4.gelbooru.com/sample.jpg">
+                <img id="image" src="https://img4.gelbooru.com/{image}">"#
+            ));
+            assert!(original(&doc, animated).unwrap().ends_with(want));
+        }
     }
     #[test]
     #[ignore = "visits the public guest preferences page"]

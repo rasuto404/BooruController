@@ -1,8 +1,12 @@
+use crate::background;
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{Receiver, TryRecvError},
 };
+
+// More than the largest window shows at once, or visible tiles would evict each other.
+const CAPACITY: usize = 512;
 
 #[derive(Default)]
 pub struct Thumbnails {
@@ -16,10 +20,10 @@ impl Thumbnails {
         self.jobs.retain(|key, job| {
             let image = match job.try_recv() {
                 Ok(image) => image,
-                Err(mpsc::TryRecvError::Empty) => return true,
-                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => None,
             };
-            if self.order.len() >= 128
+            if self.order.len() >= CAPACITY
                 && let Some(old) = self.order.pop_front()
             {
                 self.textures.remove(&old);
@@ -37,15 +41,40 @@ impl Thumbnails {
 
     pub fn get(&mut self, ctx: &Context, key: &str) -> Option<&TextureHandle> {
         if !self.textures.contains_key(key) && self.jobs.len() < 4 && !self.jobs.contains_key(key) {
-            let (tx, rx) = mpsc::channel();
             let path = key.to_owned();
-            let ctx = ctx.clone();
-            self.jobs.insert(key.to_owned(), rx);
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::library::thumbnail(&path).ok());
-                ctx.request_repaint();
-            });
+            let job = background(ctx, move || crate::library::thumbnail(&path).ok());
+            self.jobs.insert(key.to_owned(), job);
         }
         self.textures.get(key).and_then(Option::as_ref)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_large_window_keeps_every_visible_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..200)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.png"));
+                image::RgbImage::new(2, 2).save(&path).unwrap();
+                path.to_str().unwrap().to_owned()
+            })
+            .collect();
+        let ctx = Context::default();
+        let mut thumbnails = Thumbnails::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            thumbnails.poll(&ctx);
+            let shown = keys.iter().filter(|key| thumbnails.get(&ctx, key).is_some());
+            if shown.count() == keys.len() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "visible thumbnails kept reloading");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
